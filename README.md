@@ -74,8 +74,14 @@ https://github.com/user-attachments/assets/9fd5be2b-89fe-46a7-9ce8-5e985b32ab31
 - Kerosene's own pops stay quiet where this mod pops. The last setting above turns that off.
 - If Kerosene's launch control or gearbox is on for a car, Kerosene's is used there.
 
+## Credits
+
+- **[Kerosene](https://github.com/ACDevkit/Kerosene)** by ACDevkit: the way to the exhaust sound, fast shifts.
+- **Daniel210191:** made Kerosene's Drivetrain & Sound (#211), which the exhaust sound follows.
+- **viper-community:** research into the game's gearbox, engine and exhaust, which Kerosene built on.
+- **PengVIn contributors:** the mod SDK, taken from pengvin-community-mods.
+- Details and their licences are in THIRD-PARTY.md.
+
 ## Licence
 
-- Copyright (C) 2026 M45k3L, GPL-3.0-or-later. Full text in LICENSE, all credits in THIRD-PARTY.md.
-- The way to the exhaust sound and fast shifts come from Kerosene (MIT, ACDevkit and contributors).
-- Thanks to Daniel210191 (Kerosene #211), viper-community for their research, and PengVIn for the mod SDK.
+- Copyright (C) 2026 M45k3L, GPL-3.0-or-later. The full text is in LICENSE.
