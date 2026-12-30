@@ -6,6 +6,26 @@ Exhaust crackles, bangs, a DSG brap and flames, made with the game's own exhaust
 - **Works on its own.** Kerosene is not needed, and both can be on together.
 - Made for game build 1.0.2.1. On any other build it stays off.
 
+## Preview
+
+Turn the sound on in the player, it may start muted.
+
+**Lift-off at night**
+
+https://github.com/user-attachments/assets/ed48a126-2ed6-4bee-a725-6ec4ab3c9909
+
+**Launch control, then driving off**
+
+https://github.com/user-attachments/assets/162619e6-e235-4ec8-978a-ab90c21d8ac4
+
+**On the rev limiter**
+
+https://github.com/user-attachments/assets/c02a8adb-2eb2-48c0-b227-b81fa3226f94
+
+**Changing the hard cut length in the menu (the menu has changed a little since)**
+
+https://github.com/user-attachments/assets/9fd5be2b-89fe-46a7-9ce8-5e985b32ab31
+
 ## Install
 
 - For PengVIn on Linux. Close the game first.
