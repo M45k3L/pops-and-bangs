@@ -2,7 +2,7 @@
 
 Exhaust crackles, bangs, a DSG brap and flames, made with the game's own exhaust sounds.
 
-- **Disclaimer: vibecoded** :D Written with AI (Claude), tested by driving around. Use at your own risk.
+- **Disclaimer: vibecoded** Written with AI (Claude), tested by driving around.
 - **Works on its own.** Kerosene is not needed, and both can be on together.
 - Made for game build 1.0.2.1. On any other build it stays off.
 
