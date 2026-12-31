@@ -5,7 +5,11 @@
 //! Other mods may drive it.
 
 mod book;
+mod desk;
+mod fit;
 mod fuel;
+#[cfg(feature = "lab")]
+mod lab;
 mod launch;
 mod menu;
 mod pops;
@@ -14,6 +18,7 @@ mod quick;
 mod rows;
 mod street;
 mod title;
+mod torch;
 mod turbo;
 
 use std::path::PathBuf;
@@ -23,20 +28,23 @@ use std::time::Instant;
 
 use pengvin_mod::actions::{ActionId, KeyChord, PadChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::input::{PAD_A, PAD_B, Pad, PadVendor, VK_F1, VK_F7, VK_F12};
+use pengvin_mod::input::{MOD_SHIFT, PAD_A, PAD_B, Pad, PadVendor, VK_F1, VK_F7, VK_F12};
 use pengvin_mod::overlay::Overlay;
 use pengvin_mod::{Host, LogLevel, NativeMod, declare_mod};
 
 use book::{Book, COUNT, FIELDS, config, values};
-use fuel::{BOUNCE, Beats, Want};
-use launch::{Hold, Limiter, Rival, STEADY};
+use desk::{Deed, Desk};
+use fit::{Fit, Pipe};
+use fuel::{BOUNCE, Beats, STEADY, Want};
+use launch::{Hold, Limiter, Rival};
 use menu::{Buttons, Drawer, Look, Place, Press, View};
-use pops::{Config, Engine, Input, Kind, NO_FLAMES, OFF, Shot, Test};
+use pops::{Config, Engine, Input, Kind, NO_FLAMES, OFF, SAVED, Shot, Test};
 use punch::{Around, Ear, Punch};
 use quick::{Act, Quick};
 use rows::*;
-use street::Street;
+use street::{Street, Turn};
 use title::{Heard, Layer, Outcome, Played, Reading, Script, Start, Title};
+use torch::Stream;
 use turbo::Turbo;
 
 #[derive(Default)]
@@ -46,6 +54,7 @@ struct Page {
     flame_back: Option<ConfigId>,
     timing: Option<ConfigId>,
     echo: Option<ConfigId>,
+    tunnel: Option<ConfigId>,
     game: Option<ConfigId>,
 }
 
@@ -63,14 +72,20 @@ struct Seat {
 
 #[derive(Default)]
 struct Flash {
-    exhausts: Vec<[f32; 3]>,
+    exhausts: Vec<Pipe>,
     looked: u64,
     /// Still to come, two a tick.
-    left: Vec<[f32; 3]>,
+    left: Vec<Pipe>,
     of: Option<Shot>,
     /// The mod shop's exhaust flames on this car, and their colour.
     part: Option<u32>,
     tint: Option<[u8; 3]>,
+    /// What the torch is made of, and whether it burned in the last tick.
+    stream: Stream,
+    lit: bool,
+    /// The title's own gas flame, while the torch has changed it, and when it last lit one.
+    own: Option<title::Borrowed>,
+    burned: u64,
 }
 
 #[derive(Default)]
@@ -95,9 +110,15 @@ struct State {
     /// The walls around the car, and how often the log said what they do.
     street: Street,
     echoed: [u32; 2],
+    /// Whether the last word in the log was that it's a tunnel here, and how many there were.
+    tunnel: (bool, u32),
+    /// How often it looked around, and how many nanoseconds that took.
+    looks: (u32, u64),
     /// How long the hard cut's bounces are while it's at work, 0: it isn't. And how often the log said how it went.
     bouncing: i64,
     told: u32,
+    /// And how often it said when the pops on the rev limiter began.
+    stays: u32,
     fault: bool,
     clock: u32,
     /// How far the title's clock went in this tick, and when it last moved.
@@ -108,6 +129,7 @@ struct State {
     places: [Place; PAGES.len()],
     look: Look,
     was_open: bool,
+    desk: Desk,
     /// Ticks in a row the title ran. A test waits for two: the menu it was pressed in can hold the title.
     steady: u32,
     /// Since when the clutch is open, 0: it isn't.
@@ -129,6 +151,14 @@ struct State {
     /// What Kerosene does to this car itself, and when that was looked up.
     rival: Rival,
     rival_at: u64,
+    #[cfg(feature = "lab")]
+    lab: lab::Lab,
+}
+
+/// The torch is out.
+fn douse(f: &mut Flash) {
+    f.lit = false;
+    f.stream.out();
 }
 
 struct PopsAndBangs {
@@ -197,9 +227,7 @@ impl PopsAndBangs {
     }
     fn save(&self, book: &Book) {
         let (path, new) = (self.file(), self.file().with_extension("new"));
-        let done = std::fs::create_dir_all(self.host.data_dir())
-            .and_then(|()| std::fs::write(&new, book.text()))
-            .and_then(|()| std::fs::rename(&new, &path));
+        let done = std::fs::create_dir_all(self.host.data_dir()).and_then(|()| std::fs::write(&new, book.text())).and_then(|()| std::fs::rename(&new, &path));
         if let Err(why) = done {
             self.host.log(LogLevel::Warn, &format!("{}: {why}", path.display()));
         }
@@ -253,7 +281,7 @@ impl PopsAndBangs {
                 return self.show(page, st, st.book.of(&who), now);
             }
             // Changed in the launcher since: it goes to whoever's settings the page had.
-            let (last, said) = st.book.page.clone().unwrap_or_default();
+            let (last, said) = st.book.page.clone().unwrap_or_else(|| (String::new(), book::fresh()));
             if says != said {
                 self.info("the settings were changed outside the title");
                 self.edit(st, &last, said, says);
@@ -285,7 +313,7 @@ impl PopsAndBangs {
         let had = st.book.own(&who);
         let new = self.edit(st, &who, old, says); // what plays goes on with it, so a change is heard while it's made
         if !who.is_empty() && !had && st.book.own(&who) {
-            self.info(&format!("{who}: its own settings from now on, {}", PRESETS[new.preset as usize]));
+            self.info(&format!("{who}: its own settings from now on, {}", called(&st.book, new.preset)));
         }
         self.save(&st.book);
         self.show(page, st, new, now);
@@ -325,7 +353,7 @@ impl PopsAndBangs {
             if seat.who.is_none() && (seat.plate.is_some() || now >= seat.since + 2000) {
                 let who = book::key(seat.model, seat.plate.as_deref().unwrap_or(""));
                 let own = if st.book.own(&who) { "its own settings" } else { "the settings for every other car" };
-                self.info(&format!("{who}: {own}, {}", PRESETS[st.book.of(&who).preset as usize]));
+                self.info(&format!("{who}: {own}, {}", called(&st.book, st.book.of(&who).preset)));
                 seat.who = Some(who);
             }
         }
@@ -338,6 +366,12 @@ impl PopsAndBangs {
             st.book.set("", st.book.of(&who));
             self.save(&st.book);
             self.host.toast("Pops & Bangs: every car without its own settings now uses these", 4000);
+        }
+        if pressed & RESET != 0 && !who.is_empty() {
+            st.book.place(&who, Fit::default());
+            self.save(&st.book);
+            self.show(page, st, st.book.of(&who), now);
+            self.host.toast("Pops & Bangs: this car's flames are where the car says again", 3000);
         }
         if pressed & FORGET != 0 {
             if who.is_empty() {
@@ -376,23 +410,83 @@ impl PopsAndBangs {
         let mut close = false;
         if open {
             for press in presses {
-                match press {
-                    Press::Up | Press::Down => st.places[st.sheet].go(press == Press::Down, PAGES[st.sheet].rows.len()),
-                    Press::Back if st.sheet != 0 => st.sheet = 0,
-                    Press::Back => close = true,
-                    Press::Left => self.turn(page, st, false, false, now),
-                    Press::Right => self.turn(page, st, true, false, now),
-                    Press::Select => self.turn(page, st, true, true, now),
+                let row = PAGES[st.sheet].rows.get(st.places[st.sheet].row).copied();
+                let who = st.seat.as_ref().and_then(|s| s.who.as_deref()).unwrap_or_default();
+                let preset = st.book.of(who).preset;
+                let deed = match (press, row) {
+                    _ if st.desk.naming.is_some() => st.desk.typed(&st.book, press),
+                    (Press::Left | Press::Right | Press::Select, Some(Row::Slot(i))) => st.desk.press(&st.book, who, SAVED + i, preset, press),
+                    (Press::Select, Some(Row::Press(SAVE))) => st.desk.save(&st.book, who, preset),
+                    _ => {
+                        st.desk.leave();
+                        self.press(page, st, press, now, &mut close);
+                        None
+                    }
+                };
+                if let Some(deed) = deed {
+                    self.preset(page, st, deed, now);
                 }
             }
+        } else {
+            st.desk.leave();
         }
-        if close && let Ok(mut b) = self.buttons.lock() {
-            b.open = false;
+        if let Ok(mut b) = self.buttons.lock() {
+            b.typing = st.desk.naming.is_some();
+            b.open &= !close;
         }
         let view = (open && !close).then(|| Arc::new(self.view(page, st, pad, chord, key)));
         if let Ok(mut v) = self.view.lock() {
             *v = view;
         }
+    }
+    fn press(&self, page: &Page, st: &mut State, press: Press, now: u64, close: &mut bool) {
+        match press {
+            Press::Up | Press::Down => st.places[st.sheet].go(press == Press::Down, PAGES[st.sheet].rows.len()),
+            Press::Back if st.sheet != 0 => st.sheet = 0,
+            Press::Back => *close = true,
+            Press::Left => self.turn(page, st, false, false, now),
+            Press::Right => self.turn(page, st, true, false, now),
+            Press::Select => self.turn(page, st, true, true, now),
+            Press::Type(_) | Press::Erase => {}
+        }
+    }
+    /// What the player chose to do with one of their own presets.
+    fn preset(&self, page: &Page, st: &mut State, deed: Deed, now: u64) {
+        let who = match &st.seat {
+            Some(Seat { who: Some(who), .. }) => who.clone(),
+            Some(_) => return, // the plate isn't known yet
+            None => String::new(),
+        };
+        let says = match deed {
+            Deed::Use(slot) => {
+                let old = st.book.of(&who);
+                self.change(page, st, who, old, Config { preset: slot, ..old }, now);
+                return self.host.toast(&format!("Pops & Bangs: this car uses {} now", called(&st.book, slot)), 3000);
+            }
+            Deed::Full => return self.host.toast("Pops & Bangs: all 10 places are taken. Save over one on My presets, or delete one", 5000),
+            Deed::Silent => return self.host.toast("Pops & Bangs: this car is Off, there is nothing to save", 4000),
+            Deed::Keep(slot, name) => {
+                st.book.keep(slot, &name, &who);
+                format!("{name} is saved, and this car uses it")
+            }
+            Deed::Rename(slot, name) => {
+                st.book.rename(slot, &name);
+                format!("its name is {name} now")
+            }
+            Deed::Reset(slot) => {
+                st.book.reset(slot);
+                format!("{} has the default settings again", called(&st.book, slot))
+            }
+            Deed::Delete(slot) => {
+                let name = called(&st.book, slot).to_owned();
+                st.book.remove(slot);
+                format!("{name} is deleted")
+            }
+        };
+        self.info(&format!("presets: {says}"));
+        self.save(&st.book);
+        self.show(page, st, st.book.of(&who), now);
+        self.host.toast(&format!("Pops & Bangs: {says}"), 4000);
     }
     /// The chosen row one step on. `select`: A or Enter, which leaves numbers alone.
     fn turn(&self, page: &Page, st: &mut State, up: bool, select: bool, now: u64) {
@@ -416,9 +510,16 @@ impl PopsAndBangs {
                 if select && !list && (f.1, f.2) != (0, 1) {
                     return;
                 }
+                if who.is_empty() && key.starts_with("fit_") {
+                    return self.host.toast("Pops & Bangs: get in the car first, this is for one car", 3000);
+                }
                 let old = st.book.of(&who);
                 let mut v = values(&old);
                 v[i] = menu::step(v[i], (f.1, f.2, f.3), list, up);
+                // Past the empty places among the presets.
+                while key == "style" && !st.book.has(v[i]) {
+                    v[i] = menu::step(v[i], (f.1, f.2, f.3), list, up);
+                }
                 self.change(page, st, who, old, config(v), now);
             }
             Some(Row::Back) => {
@@ -433,6 +534,11 @@ impl PopsAndBangs {
             }
             Some(Row::Echo) => {
                 if let Some(id) = page.echo.filter(|_| !select) {
+                    c.set_int(id, menu::step(c.get_int(id), ECHO_RANGE, false, up));
+                }
+            }
+            Some(Row::Tunnel) => {
+                if let Some(id) = page.tunnel.filter(|_| !select) {
                     c.set_int(id, menu::step(c.get_int(id), ECHO_RANGE, false, up));
                 }
             }
@@ -459,8 +565,9 @@ impl PopsAndBangs {
         let back = page.flame_back.map_or(0, |id| c.get_int(id));
         let timing = page.timing.map_or(0, |id| c.get_int(id));
         let echo = page.echo.map_or(100, |id| c.get_int(id));
+        let tunnel = page.tunnel.map_or(100, |id| c.get_int(id));
         let game = page.game.map_or(0, |id| c.get_int(id));
-        let rows = rows::cells(st.sheet, &v, [back, timing, echo, game], page.quiet_others.is_some_and(|id| c.get_bool(id)), st.redline);
+        let mut rows = rows::cells(st.sheet, &v, [back, timing, echo, tunnel, game], page.quiet_others.is_some_and(|id| c.get_bool(id)), st.redline);
         let crumb = match who {
             None => "On foot · settings for every other car".into(),
             Some(None) => "Reading this car...".into(),
@@ -470,6 +577,11 @@ impl PopsAndBangs {
                 if plate.is_empty() { format!("This model · {own}") } else { format!("Plate {plate} · {own}") }
             }
         };
+        rows::own_presets(&mut rows, st.sheet, st.places[st.sheet].row, v[0], &st.book, &st.desk);
+        if let Some(naming) = &st.desk.naming {
+            let hints = ["Keyboard: Type a name", "Backspace: Erase", "Enter / A: Save", "Esc / B: Cancel", ""].map(String::from);
+            return View { look: st.look, title: "NAME THE PRESET", crumb: naming.says().into(), rows: vec![naming.row()], place: Place::default(), hints };
+        }
         let leave = if st.sheet == 0 { "Close" } else { "Back" };
         let hints = if let Some(slot) = pad {
             let playstation = self.host.input().pad_vendor(slot) == PadVendor::PlayStation;
@@ -490,7 +602,7 @@ impl PopsAndBangs {
 
     /// A pop: the punch, which is `heard` from there, and `game` percent of the title's own sound behind it.
     #[allow(clippy::too_many_arguments)]
-    fn shoot(&self, title: &Title, st: &mut State, id: u32, c: &Config, shot: &Shot, heard: Option<Heard>, (shift, echo, game): (i64, i64, i64)) -> bool {
+    fn shoot(&self, title: &Title, st: &mut State, id: u32, c: &Config, shot: &Shot, heard: Option<Heard>, (shift, echo, game): (i64, [i64; 2], i64)) -> bool {
         let level = punch::level(c, shot);
         // A brap is always the mod's own alone.
         let game = if shot.kind == Kind::Brap { 0 } else { game };
@@ -552,13 +664,16 @@ impl PopsAndBangs {
         played != Played::No
     }
     #[allow(clippy::too_many_arguments)]
-    fn punch(&self, punch: &Punch, st: &mut State, c: &Config, shot: &Shot, level: f32, heard: Option<Heard>, (shift, echo): (i64, i64)) {
+    fn punch(&self, punch: &Punch, st: &mut State, c: &Config, shot: &Shot, level: f32, heard: Option<Heard>, (shift, [echo, tunnel]): (i64, [i64; 2])) {
         let ear = heard.map_or(Ear { left: 0.7, right: 0.7, treble: 20_000.0 }, |(from, heading, at, inside)| punch::ear(from, heading, at, inside));
         // "id say 120 sounds the best": the player's 120 is 100 now.
-        let echo = 0.012 * echo as f32;
-        let echoes = heard.map_or_else(Vec::new, |h| st.street.echoes(shot.kind, echo, h, self.now()));
-        let around = Around { ear, echoes: &echoes, open: echo, long: st.street.built_up(self.now()) };
-        punch.play(shot, level, 0.01 * c.bang_bass as f32, &around, shift);
+        // In a tunnel there's neither the open nor a street, but it answers louder than both.
+        let (inside, roof) = (st.street.tunnel(), st.street.roofed());
+        let echo = 0.012 * echo as f32 * (1.0 - inside);
+        let [tunnel, roof] = [inside, roof].map(|v| 0.01 * tunnel as f32 * v);
+        let echoes = heard.map_or_else(Vec::new, |h| st.street.echoes(shot.kind, punch::more(c, shot.kind), echo, h, self.now()));
+        let around = Around { ear, echoes: &echoes, open: echo, long: st.street.built_up(self.now()), tunnel, roof, high: st.street.high() };
+        punch.play(shot, level, punch::more(c, shot.kind), &around, shift);
         let bit = 1 << (24 + shot.kind as u32);
         if st.said & bit == 0 {
             st.said |= bit;
@@ -569,7 +684,12 @@ impl PopsAndBangs {
         if shot.kind == Kind::Bang && st.echoed[usize::from(walls)] < if walls { 80 } else { 10 } {
             st.echoed[usize::from(walls)] += 1;
             let list: Vec<String> = echoes.iter().map(|e| format!("{:.0} ms {:.2}/{:.2}", e.wait, e.ear.left, e.ear.right)).collect();
-            self.info(&format!("street: walls at {:?} m{}, echoes {}", st.street.distances(), if around.long { ", built up" } else { "" }, if list.is_empty() { "none".into() } else { list.join(", ") }));
+            self.info(&format!(
+                "street: walls at {:?} m{}, echoes {}",
+                st.street.distances(),
+                if around.long { ", built up" } else { "" },
+                if list.is_empty() { "none".into() } else { list.join(", ") }
+            ));
         }
     }
 
@@ -580,11 +700,7 @@ impl PopsAndBangs {
             let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
             let kerosene = |name: &str| read(data.with_file_name("Kerosene").join(name));
             let there = data.ancestors().nth(2).is_some_and(|d| title::has_kerosene(&read(d.join("state.toml"))));
-            let rival = if there {
-                launch::kerosenes(&kerosene("drivetrain.ini"), &kerosene("drivetrain_setups.ini"), who)
-            } else {
-                Rival::default()
-            };
+            let rival = if there { launch::kerosenes(&kerosene("drivetrain.ini"), &kerosene("drivetrain_setups.ini"), who) } else { Rival::default() };
             // Said once for each car.
             let mut tell = |bit: u32, on: bool, text: &str| {
                 if on && st.said & bit == 0 {
@@ -594,39 +710,94 @@ impl PopsAndBangs {
                 }
             };
             tell(1 << 18, c.hold && rival.launch, "Kerosene's launch control is on for this car, so it sets the RPM");
-            tell(
-                1 << 19,
-                c.fast && rival.drives && !rival.fast,
-                "Kerosene drives this car's gearbox: turn on Fast Shifts in its Drivetrain & Sound menu",
-            );
+            tell(1 << 19, c.fast && rival.drives && !rival.fast, "Kerosene drives this car's gearbox: turn on Fast Shifts in its Drivetrain & Sound menu");
             (st.rival, st.rival_at) = (rival, now);
         }
         st.rival
     }
 
-    fn burn(&self, script: Script, st: &mut State, car: [u64; 2], shot: Option<&Shot>, back: f32, now: u64) {
+    /// Where the car's exhausts are and which colour its flames have, looked up again now and then.
+    fn pipes(&self, script: Script, f: &mut Flash, car: [u64; 2], now: u64) {
+        if f.looked != 0 && now < f.looked + 2000 {
+            return;
+        }
+        let (outlets, before) = (script.outlets(car), std::mem::take(&mut f.exhausts));
+        let turned: Vec<_> = outlets.iter().map(|&(part, _)| script.aside(car, part)).collect();
+        f.exhausts = outlets.iter().zip(&turned).map(|(o, t)| Pipe::new(o.1, *t)).collect();
+        if f.exhausts.len() != before.len() || f.exhausts.iter().zip(&before).any(|(a, b)| (a.at[1] - b.at[1]).abs() > 0.05) {
+            self.info(&format!("exhausts: at {:.2?}, turned {turned:.2?}", outlets.iter().map(|o| o.1).collect::<Vec<_>>()));
+        }
+        f.looked = now;
+        let part = script.flame_part(car);
+        if f.part != Some(part) {
+            f.part = Some(part);
+            let tint = title::tint(part);
+            f.tint = tint.map(|t| t.1);
+            self.info(&format!("flames: part {part:08x} from the mod shop, {}", tint.map_or("the plain colour", |t| t.0)));
+        }
+    }
+
+    /// The torch, as far as it burns now: its flames, and what is `heard` of them.
+    #[allow(clippy::too_many_arguments)]
+    fn torch(&self, script: Script, st: &mut State, car: [u64; 2], c: &Config, back: f32, heard: Option<Heard>, shift: i64, now: u64) {
+        #[cfg(feature = "lab")]
+        let (look, demo) = (st.lab.look, st.lab.demo(now));
+        #[cfg(not(feature = "lab"))]
+        let (look, demo) = (torch::Look::default(), None);
+        let Some(fire) = demo.or_else(|| st.engine.fire(c)).filter(|_| script.flames_ready()) else { return douse(&mut st.flash) };
+        let f = &mut st.flash;
+        self.pipes(script, f, car, now);
+        let (t, lit) = (&c.torch, !std::mem::replace(&mut f.lit, true));
+        for p in f.stream.pieces(t, &look, &fire, f.exhausts.len(), now) {
+            let pipe = f.exhausts[p.exhaust].torch(&c.fit, back);
+            // Set anew while it burns: from how it was.
+            let set = [t.follow, t.speed];
+            if let Some(own) = f.own.take_if(|o| o.set != set) {
+                script.give_back(own);
+            }
+            if f.own.is_none() {
+                f.own = script.borrow_gas(set, look.cone);
+            }
+            // Without its own time each would burn for seconds, and they'd pile up.
+            if f.own.is_none() || !script.gas_lasts(0.001 * p.last as f32) {
+                if st.said & 1 << 23 == 0 {
+                    st.said |= 1 << 23;
+                    self.host.log(LogLevel::Warn, "torch: the title's gas flame isn't as expected, so there is none");
+                }
+                break;
+            }
+            f.burned = now;
+            script.jet(car, pipe.at, [std::f32::consts::FRAC_PI_2 + pipe.down, 0.0, pipe.aside + p.side], p.scale, p.alpha, f.tint);
+        }
+        if demo.is_some() {
+            return;
+        }
+        if lit && st.said & 1 << 22 == 0 {
+            st.said |= 1 << 22;
+            self.info(&format!("torch: {} exhausts, {} flames each, {} % bright", f.exhausts.len(), torch::fan(t, &look).0.len(), t.bright));
+        }
+        let grains = f.stream.grains(now);
+        if let Some(punch) = self.punch.as_ref().filter(|p| t.loud > 0 && p.works()) {
+            let ear = heard.map_or(Ear { left: 0.7, right: 0.7, treble: 20_000.0 }, |(from, heading, at, inside)| punch::ear(from, heading, at, inside));
+            // Softer as it burns down.
+            punch.torch(ear, 0.01 * t.loud as f32 * fire.size().clamp(0.5, 1.2), &grains, lit, shift);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn burn(&self, script: Script, st: &mut State, car: [u64; 2], shot: Option<&Shot>, fit: &Fit, back: f32, now: u64) {
         let f = &mut st.flash;
         if let Some(shot) = shot.filter(|s| s.flame > 0.0 && (f.left.is_empty() || f.of.is_none_or(|o| s.outshines(&o)))) {
             if !script.flames_ready() {
                 return;
             }
-            if f.looked == 0 || now >= f.looked + 2000 {
-                f.exhausts = script.exhausts(car);
-                f.looked = now;
-                let part = script.flame_part(car);
-                if f.part != Some(part) {
-                    f.part = Some(part);
-                    let tint = title::tint(part);
-                    f.tint = tint.map(|t| t.1);
-                    self.info(&format!("flames: part {part:08x} from the mod shop, {}", tint.map_or("the plain colour", |t| t.0)));
-                }
-            }
+            self.pipes(script, f, car, now);
             f.of = Some(*shot);
-            f.left = f.exhausts.clone();
+            f.left = f.exhausts.iter().map(|p| p.fitted(fit, back)).collect();
         }
         let Some(of) = f.of else { return };
-        for at in f.left.drain(..f.left.len().min(2)) {
-            script.flame(car, at, back, of.flame.clamp(0.2, 3.0), of.small(), f.tint);
+        for pipe in f.left.drain(..f.left.len().min(2)) {
+            script.flame(car, pipe, of.flame.clamp(0.2, 3.0), of.small(), f.tint);
         }
     }
 
@@ -634,7 +805,11 @@ impl PopsAndBangs {
     fn bounce(&self, st: &mut State, engine: usize, want: Option<Want>) -> Beats {
         let long = want.map_or(0, |w| w.span as i64);
         let new = long != st.bouncing;
-        if st.bouncing != 0 && new && st.told < 60 && let Ok(b) = BOUNCE.lock() {
+        if st.bouncing != 0
+            && new
+            && st.told < 60
+            && let Ok(b) = BOUNCE.lock()
+        {
             let s = b.sum();
             if s.cuts >= 5 {
                 st.told += 1;
@@ -701,6 +876,7 @@ impl PopsAndBangs {
             st.limiter = Limiter::default();
             st.quick = Quick::default();
             st.flash.left.clear();
+            douse(&mut st.flash);
             title.hush(false);
             title.spool(None);
             st.turbo = Turbo::default();
@@ -753,7 +929,10 @@ impl PopsAndBangs {
         st.redline = r.redline;
         script.driving(car, &mut x);
         // Standing on the handbrake the clutch is open and the engine revs freely.
-        x.cut = r.throttle < 0.25 && r.target == r.gear && (!r.open || x.speed < 2.0);
+        x.cut = r.throttle < 0.25 && r.target == r.gear && (!r.open || x.hand || x.speed < 2.0);
+        // A little below the title's own, which then never cuts on its own when the hard cut is on.
+        let edge = 0.999 * r.limit;
+        x.there = title::reached() || x.rpm >= edge;
         if c.on() && c.flames != NO_FLAMES && now % 1000 < 20 {
             script.flames_ready();
         }
@@ -768,27 +947,46 @@ impl PopsAndBangs {
         let target = (c.hold && !blocked && !rival.launch).then_some(0.01 * c.hold_rpm as f32);
         let hard = if blocked || st.fuel.is_none() { 0 } else { c.hard };
         st.limit = st.hold.tick(target, &x, ms, hard & 2 != 0);
-        // Standing on the handbrake the clutch is open all the time, and that's no gear change.
-        let shifting = r.target != r.gear || (r.open && x.speed >= 2.0);
+        // On the handbrake the clutch is open all the time, and that's no gear change.
+        let shifting = r.target != r.gear || (r.open && !x.hand && x.speed >= 2.0);
         x.limit = st.limiter.tick(&x, shifting, c.on() && c.gear(true).sound != OFF) && !st.hold.on() && !blocked;
         let own = st.limiter.native(&x);
+        if let Some(waited) = st.limiter.waited.filter(|_| x.limit && st.stays < 60) {
+            st.stays += 1;
+            let how = if x.sliding {
+                "sliding"
+            } else if x.hand || x.braked() {
+                "held"
+            } else if !x.higher {
+                "last gear"
+            } else if st.limiter.spins(&x) {
+                "wheels spinning"
+            } else {
+                "with grip"
+            };
+            self.info(&format!("rev limiter: popping after {waited} ms in gear {} at {:.0} km/h, {how}", x.gear, 3.6 * x.speed));
+        }
         let long = if st.hold.on() { c.launch_ms } else { c.hard_ms };
         let want = if st.hold.on() && hard & 2 != 0 {
             Some(Reading::want(0.01 * c.hold_rpm as f32 * r.redline, long))
         } else if x.limit && hard & 1 != 0 {
-            // A little below the title's own, which then never cuts on its own.
-            Some(Reading::want(0.999 * r.limit, long))
+            Some(Want { rise: if r.open { 0.5 } else { 1.3 }, ..Reading::want(edge, long) })
         } else {
             None
         };
-        x.beats = self.bounce(st, r.engine, want);
+        // Without a hard cut the title is only watched on its own limiter.
+        x.beats = self.bounce(st, r.engine, want.or(Some(Reading::want(edge, 0))));
         x.span = if want.is_some() { long as u32 } else { STEADY as u32 };
         x.bounce = want.is_some() || x.limit;
-        if want.is_none() && own {
-            x.beats = [Some(0), None];
+        if want.is_none() && st.fuel.is_none() {
+            x.beats = [own.then_some(0), None];
         }
         // Held still it pops once it's there. Where Kerosene holds the engine it's enough that the driver wants it.
-        x.launch = if rival.launch { c.hold && x.held() && !x.braked() && !x.limit } else { st.hold.on() && (want.is_some() || x.revs() > 0.01 * c.hold_rpm as f32 - 0.05) };
+        x.launch = if rival.launch {
+            c.hold && x.held() && !x.braked() && !x.limit
+        } else {
+            st.hold.on() && (want.is_some() || x.revs() > 0.01 * c.hold_rpm as f32 - 0.05)
+        };
         if st.hold.on() && st.said & 1 << 17 == 0 {
             st.said |= 1 << 17;
             self.info(&format!("launch control holds {:.0} rpm", 0.01 * c.hold_rpm as f32 * x.redline));
@@ -796,11 +994,7 @@ impl PopsAndBangs {
         let launching = !blocked && (st.hold.on() || (rival.launch && x.launch));
         self.spool(title, st, &c, &x, launching.then_some(ms));
         // Only on what was read in this tick.
-        let act = if c.fast && !blocked && !rival.drives && st.read.is_some_and(|r| r.0 == now) {
-            st.quick.tick(&x, r.target, r.top)
-        } else {
-            None
-        };
+        let act = if c.fast && !blocked && !rival.drives && st.read.is_some_and(|r| r.0 == now) { st.quick.tick(&x, r.target, r.top) } else { None };
         if let Some(act) = act
             && title.gearbox_free()
             && title.shift(id, act)
@@ -827,17 +1021,42 @@ impl PopsAndBangs {
             title.calm(id);
         }
         let mut place = None;
-        if c.on() && !blocked && let Some(punch) = &self.punch {
-            punch.ready(c.pop_punch, c.bang_punch);
+        if c.on()
+            && !blocked
+            && let Some(punch) = &self.punch
+        {
+            punch.ready(&c);
             place = script.hears(car);
             if let Some((_, _, at, _)) = place {
-                // One direction a tick, from a little above the exhausts.
+                // Two looks a tick, from a little above the exhausts: always up, and to one side for the street or under a roof.
+                let began = Instant::now();
                 let from = [at[0], at[1], at[2] + 0.6];
-                let hit = script.wall(car, from, st.street.way(), street::FAR);
-                st.street.saw(from, hit, now);
+                let up = st.street.ahead(from, now);
+                let hit = script.wall(car, up, [0.0, 0.0, 1.0], street::HIGH);
+                st.street.saw_above(up, hit, now);
+                match st.street.turn() {
+                    Turn::Street(way) => st.street.saw(from, script.wall(car, from, way, street::FAR), now),
+                    Turn::Side(way) => st.street.saw_side(from, script.wall(car, from, way, street::NEAR), now),
+                    Turn::Slant(way) => st.street.saw_slant(from, script.wall(car, from, way, 1.5 * street::HIGH)),
+                }
+                st.looks.0 += 1;
+                st.looks.1 += began.elapsed().as_nanos() as u64;
+                if st.looks.0 == 3000 {
+                    self.info(&format!("looking for walls and roofs takes {:.1} µs a frame", st.looks.1 as f64 / 3e6));
+                }
+                let inside = st.street.tunnel().max(0.99 * st.street.roofed());
+                if (if st.tunnel.0 { inside < 0.2 } else { inside > 0.8 }) && st.tunnel.1 < 60 {
+                    st.tunnel = (!st.tunnel.0, st.tunnel.1 + 1);
+                    let (high, sides) = st.street.roof();
+                    self.info(&format!(
+                        "roof: {}, {high:.1} m up, closed to {sides} of 8 sides, a tunnel to {:.2}",
+                        if st.tunnel.0 { "under one" } else { "none" },
+                        st.street.tunnel()
+                    ));
+                }
             }
         }
-        let echo = page.echo.map_or(100, |id| self.host.config().get_int(id)).clamp(ECHO_RANGE.0, ECHO_RANGE.1);
+        let echo = [page.echo, page.tunnel].map(|e| e.map_or(100, |id| self.host.config().get_int(id)).clamp(ECHO_RANGE.0, ECHO_RANGE.1));
         let mut heard: Option<Shot> = None;
         for shot in &shots {
             if !st.fault && self.shoot(title, st, id, &c, shot, place, (shift, echo, game)) && heard.is_none_or(|h| shot.outshines(&h)) {
@@ -849,7 +1068,12 @@ impl PopsAndBangs {
             sorry("the game didn't take the sound for this car");
         }
         let back = page.flame_back.map_or(8, |id| self.host.config().get_int(id)).clamp(0, 50) as f32 * 0.01;
-        self.burn(script, st, car, heard.as_ref(), back, now);
+        self.burn(script, st, car, heard.as_ref(), &c.fit, back, now);
+        #[cfg(feature = "lab")]
+        if !blocked && st.lab.tick(self.host, script, car, now) {
+            return douse(&mut st.flash);
+        }
+        self.torch(script, st, car, &c, back, place, shift, now);
     }
 }
 
@@ -891,73 +1115,31 @@ impl NativeMod for PopsAndBangs {
         let c = host.config();
         let user = std::ptr::from_ref(self) as usize;
         let mut page = self.page.lock().map_err(|e| e.to_string())?;
-        for (i, (f, v)) in FIELDS.iter().zip(values(&Config::default())).enumerate() {
+        // The launcher's list has the names as they are at this start.
+        let book = std::fs::read_to_string(self.file()).map_or_else(|_| Book::default(), |t| Book::parse(&t));
+        let names: Vec<_> = (0..PRESETS.len() as i64).map(|p| called(&book, p)).collect();
+        for (i, (f, v)) in FIELDS.iter().zip(values(&book::fresh())).enumerate() {
             let row = (ROWS[i].0, brief(i));
             let id = match f.0 {
+                "style" => c.register_choice(f.0, row.0, row.1, &names, v as u32, None, 0),
                 key if list(key).is_some() => c.register_choice(f.0, row.0, row.1, list(key).unwrap_or_default(), v as u32, None, 0),
                 _ if (f.1, f.2) == (0, 1) => c.register_bool(f.0, row.0, row.1, v != 0, None, 0),
                 _ => c.register_int(f.0, row.0, row.1, v, f.1, f.2, f.3, None, 0),
             };
             page.rows.push(id.ok_or_else(|| format!("the setting {} could not be registered", f.0))?);
-            if f.0 == "setup" {
+            if f.0 == "style" {
                 c.register_button("test_bang", BANG.0, BANG.1, press_bang, user);
                 c.register_button("test_lift", LIFT.0, LIFT.1, press_lift, user);
                 c.register_button("test_up", UP.0, UP.1, press_up, user);
                 c.register_button("test_down", DOWN.0, DOWN.1, press_down, user);
             }
         }
-        page.flame_back = c.register_int(
-            "flame_back",
-            BACK.0,
-            BACK.1,
-            8,
-            BACK_RANGE.0,
-            BACK_RANGE.1,
-            BACK_RANGE.2,
-            None,
-            0,
-        );
-        page.timing = c.register_int(
-            "punch_timing",
-            TIMING.0,
-            TIMING.1,
-            0,
-            TIMING_RANGE.0,
-            TIMING_RANGE.1,
-            TIMING_RANGE.2,
-            None,
-            0,
-        );
-        page.echo = c.register_int(
-            "outdoor_echo",
-            ECHO.0,
-            ECHO.1,
-            100,
-            ECHO_RANGE.0,
-            ECHO_RANGE.1,
-            ECHO_RANGE.2,
-            None,
-            0,
-        );
-        page.game = c.register_int(
-            "game_pop",
-            GAME.0,
-            GAME.1,
-            0,
-            GAME_RANGE.0,
-            GAME_RANGE.1,
-            GAME_RANGE.2,
-            None,
-            0,
-        );
-        page.quiet_others = c.register_bool(
-            "quiet_others",
-            QUIET.0,
-            QUIET.1,
-            true,
-            None,
-            0,
-        );
+        page.flame_back = c.register_int("flame_back", BACK.0, BACK.1, 8, BACK_RANGE.0, BACK_RANGE.1, BACK_RANGE.2, None, 0);
+        page.timing = c.register_int("punch_timing", TIMING.0, TIMING.1, 0, TIMING_RANGE.0, TIMING_RANGE.1, TIMING_RANGE.2, None, 0);
+        page.echo = c.register_int("outdoor_echo", ECHO.0, ECHO.1, 100, ECHO_RANGE.0, ECHO_RANGE.1, ECHO_RANGE.2, None, 0);
+        page.tunnel = c.register_int("tunnel_echo", TUNNEL.0, TUNNEL.1, 100, ECHO_RANGE.0, ECHO_RANGE.1, ECHO_RANGE.2, None, 0);
+        page.game = c.register_int("game_pop", GAME.0, GAME.1, 0, GAME_RANGE.0, GAME_RANGE.1, GAME_RANGE.2, None, 0);
+        page.quiet_others = c.register_bool("quiet_others", QUIET.0, QUIET.1, true, None, 0);
         c.register_button("for_all", ALL.0, ALL.1, press_all, user);
         c.register_button("forget", DROP.0, DROP.1, press_forget, user);
         let action = host
@@ -986,8 +1168,14 @@ impl NativeMod for PopsAndBangs {
         let st = &mut *st;
         let now = self.now();
         st.limit = 1.0;
+        if now > st.flash.burned + 1000
+            && let Some(own) = st.flash.own.take()
+        {
+            Script(self.host).give_back(own);
+        }
         if page.rows.len() != FIELDS.len() || !player_ready {
             st.engine.quiet();
+            douse(&mut st.flash);
             title.hush(false);
             title.spool(None);
             self.bounce(st, 0, None);
@@ -1049,7 +1237,7 @@ impl NativeMod for PopsAndBangs {
         if frame.is_multiple_of(6) || !st.started {
             self.sync(&page, st, now);
         }
-        if pressed & (FOR_ALL | FORGET) != 0 {
+        if pressed & (FOR_ALL | FORGET | RESET) != 0 {
             self.carry_out(&page, st, pressed, now);
         }
         self.drive(&page, st, pressed, driving, now);
@@ -1069,7 +1257,10 @@ impl NativeMod for PopsAndBangs {
 
     fn on_key(&self, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
         let ready = self.ready();
-        down && modifiers == 0 && self.buttons.lock().is_ok_and(|mut b| b.key(vk, repeats, ready))
+        down && self
+            .buttons
+            .lock()
+            .is_ok_and(|mut b| if b.typing { b.typed(vk, repeats, modifiers & MOD_SHIFT != 0, ready) } else { modifiers == 0 && b.key(vk, repeats, ready) })
     }
 
     fn on_gamepad(&self, slot: u32, connected: bool, pad: &mut Pad) -> u32 {

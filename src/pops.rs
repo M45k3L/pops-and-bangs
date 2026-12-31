@@ -1,14 +1,23 @@
 //! When an exhaust pops, how hard and in what rhythm. Pure rules, no title code.
 
+use crate::fit::Fit;
 use crate::fuel::Beats;
+use crate::torch::{ALWAYS, BRIEF, Burning, Fire, NEVER, Torch};
 
 pub const OFF: i64 = 0;
-pub const FULL_SEND: i64 = 1;
-pub const CUSTOM: i64 = 2;
-/// After Custom, so that the numbers in files from before stay right.
-pub const BOMBA: i64 = 3;
-pub const MID: i64 = 4;
-pub const SOFT: i64 = 5;
+/// Everything off, and one switch away from the player's first own setup: for every car nothing was set for.
+pub const DEFAULT: i64 = 1;
+/// The player's own setups, from the menu's "Save as preset".
+pub const LIGHT: i64 = 2;
+pub const MID: i64 = 3;
+pub const HARD: i64 = 4;
+pub const BAZOOKA: i64 = 5;
+pub const TORCH: i64 = 6;
+/// Each car's own.
+pub const CUSTOM: i64 = 7;
+/// From here on the player's own, saved in the menu: the book knows what they are.
+pub const SAVED: i64 = 8;
+pub const SLOTS: i64 = 10;
 pub const NO_FLAMES: i64 = 0;
 pub const BANG_FLAMES: i64 = 1;
 pub const ALL_FLAMES: i64 = 2;
@@ -21,8 +30,8 @@ pub const POPS: i64 = 0;
 pub const BANGS: i64 = 1;
 pub const BANG_POPS: i64 = 2;
 pub const BRAP: i64 = 3;
-/// The brap was "just right" with this, and stays so whatever is set for pops and bangs.
-const BRAP_LOUD: i64 = 6;
+/// The brap was "just right" with this. It has its own loudness on top, whatever is set for pops and bangs.
+pub const BRAP_LOUD: i64 = 6;
 /// The punch at which pops and bangs sound as they were made: softer below, harder above.
 pub const AS_MADE: i64 = 50;
 
@@ -32,6 +41,8 @@ pub const SHORTEST: u64 = 45;
 const LOUD: i64 = 12;
 /// The most a shot adds to the title's own level, in dB. The title takes up to 24.
 pub const LOUDEST: f32 = 30.0;
+/// The accelerator counts as pressed from here on: whatever plays off it ends.
+const PRESSED: f32 = 0.2;
 /// A lift has no end in time: it goes on until the revs are down.
 const OPEN_END: u64 = u64::MAX;
 
@@ -108,9 +119,11 @@ pub struct Config {
     /// How far from `gap` each wait may be, in percent of it: 0 even, 100 from none to twice as long.
     pub random: i64,
     pub bangs: i64,
-    /// Of pops and crackles; bangs have `bang_loud`, and a brap is always as loud.
+    /// Of pops and crackles; bangs and braps have their own.
     pub loud: i64,
     pub bang_loud: i64,
+    /// 0: the brap as it was just right.
+    pub brap_loud: i64,
     /// How hard they hit, in percent: `AS_MADE`, softer or harder.
     pub pop_punch: i64,
     pub bang_punch: i64,
@@ -118,6 +131,10 @@ pub struct Config {
     pub bang_bass: i64,
     pub flames: i64,
     pub flame_size: i64,
+    /// On a lift-off the exhausts burn on, and a bang blows it out.
+    pub torch: Torch,
+    /// Where the flames of this very car are. The book has it apart from the rest.
+    pub fit: Fit,
 }
 
 /// Nothing set yet: off. A setting missing in an older file has its value from here.
@@ -147,11 +164,14 @@ impl Default for Config {
             bangs: 20,
             loud: 0,
             bang_loud: 0,
+            brap_loud: 0,
             pop_punch: AS_MADE,
             bang_punch: AS_MADE,
             bang_bass: 0,
             flames: ALL_FLAMES,
             flame_size: 100,
+            torch: Torch::default(),
+            fit: Fit::default(),
         }
     }
 }
@@ -163,14 +183,22 @@ impl Config {
     pub fn loudness(&self, kind: Kind) -> i64 {
         match kind {
             Kind::Bang => self.bang_loud,
-            Kind::Brap => BRAP_LOUD,
+            Kind::Brap => BRAP_LOUD + self.brap_loud,
             Kind::Pop | Kind::Crackle => self.loud,
         }
+    }
+    /// How much edge and echo a brap has, 0 to 1. The quiet one was just right without; louder it was "kinda dull".
+    pub fn bite(&self) -> f32 {
+        (self.brap_loud as f32 / 12.0).clamp(0.0, 1.0)
     }
     /// What a gear change plays.
     pub fn gear(&self, up: bool) -> Shift {
         let shift = if up { self.up } else { self.down }.played();
         Shift { sound: if self.shifts { shift.sound } else { OFF }, ..shift }
+    }
+    /// Whether a lift-off has a torch, with pops of its own instead of the usual ones.
+    pub fn torches(&self) -> bool {
+        self.torch.on && self.flames != NO_FLAMES
     }
     pub fn stock(&self) -> bool {
         !matches!(self.preset, OFF | CUSTOM)
@@ -179,10 +207,9 @@ impl Config {
     pub fn same(&self, other: &Self) -> bool {
         Self { preset: other.preset, ..*self } == *other
     }
-    /// What a preset stands for. Off and Custom keep the values as they are; the others are setups of the player's own, all of it.
-    pub fn choose(self, preset: i64) -> Self {
-        let preset = preset.clamp(OFF, SOFT);
-        let full = Self {
+    /// The first setup the player made. What they saved later all goes from it.
+    pub fn full(self, preset: i64) -> Self {
+        Self {
             preset,
             lift: true,
             arm: 100,
@@ -206,49 +233,127 @@ impl Config {
             sharp: false,
             loud: 0,
             bang_loud: 0,
+            brap_loud: 0,
             pop_punch: AS_MADE,
             bang_punch: AS_MADE,
             bang_bass: 0,
             flames: ALL_FLAMES,
             flame_size: 150,
-        };
+            torch: Torch::default(),
+            fit: self.fit,
+        }
+    }
+    /// What a preset stands for. Off and Custom keep the values as they are; the others are setups of the player's own, all of it.
+    pub fn choose(self, preset: i64) -> Self {
+        let preset = preset.clamp(OFF, SAVED + SLOTS - 1);
+        let full = self.full(preset);
+        let silent = Self { lift: false, shifts: false, limiter: false, hold: false, hard: 0, turbo: false, fast: false, ..full };
         match preset {
-            FULL_SEND => full,
-            // Longer lift-offs with louder pops, and a faster hard cut on the limiter than on the launch.
-            BOMBA => Self {
-                until: 40,
-                bangs: 35,
+            DEFAULT => silent,
+            // Soft pops off the accelerator, nothing else.
+            LIGHT => Self {
+                lift: true,
+                from: 75,
+                until: 50,
+                gap: 800,
+                random: 95,
+                bangs: 0,
+                up: shift(DSG, 85, BRAP, 8, 15),
                 down: shift(OWN, 65, POPS, 1, 60),
-                hard_ms: 80,
-                launch_ms: 210,
-                turbo: false,
-                loud: 12,
-                bang_bass: 20,
-                flame_size: 120,
-                ..full
+                hold_rpm: 50,
+                hard_ms: 140,
+                launch_ms: 250,
+                loud: -6,
+                pop_punch: 35,
+                bang_punch: 75,
+                bang_bass: 60,
+                torch: Torch {
+                    from: 40,
+                    rest: 700,
+                    burn: 3500,
+                    rpm: 50,
+                    bang: ALWAYS,
+                    bright: 40,
+                    flames: 3,
+                    size: 145,
+                    long: 240,
+                    low: 100,
+                    follow: 75,
+                    ..Torch::default()
+                },
+                ..silent
             },
-            // A few pops, now and then a bang, one pop for a gear change.
+            // Now and then a bang, and one pop for a gear change.
             MID => Self {
-                gap: 505,
-                random: 90,
-                bangs: 10,
-                up: shift(OWN, 80, POPS, 1, 15),
-                down: shift(OWN, 80, POPS, 1, 15),
-                hard: 2,
-                hard_ms: 80,
-                launch_ms: 220,
-                turbo: false,
-                fast: false,
-                loud: 3,
+                lift: true,
+                until: 50,
+                gap: 620,
+                bangs: 15,
+                shifts: true,
+                up: shift(OWN, 80, POPS, 1, 60),
+                down: shift(OWN, 70, POPS, 1, 60),
+                turbo: true,
+                loud: -4,
+                bang_loud: -10,
+                bang_punch: 30,
+                bang_bass: 50,
+                ..silent
+            },
+            // Brap, launch control, hard cut and fast shifts.
+            HARD => Self { gap: 515, bangs: 30, hard_ms: 140, bang_loud: -6, bang_punch: 35, bang_bass: 30, ..full },
+            BAZOOKA => Self {
+                gap: 555,
+                bangs: 45,
+                down: shift(ONE_BANG, 70, BANGS, 1, 60),
+                loud: 5,
+                bang_loud: 2,
+                brap_loud: 6,
+                pop_punch: 65,
+                bang_bass: 50,
+                flame_size: 175,
                 ..full
             },
-            // The same without bangs, and nothing holds the revs for a launch.
-            SOFT => Self { preset, bangs: 0, hold: false, hard: 1, hard_ms: 160, ..self.choose(MID) },
+            TORCH => Self {
+                arm: 95,
+                from: 85,
+                until: 15,
+                gap: 910,
+                bangs: 100,
+                up: shift(DSG, 85, BRAP, 8, 15),
+                down: shift(OWN, 65, POPS, 1, 60),
+                hold_rpm: 50,
+                hard_ms: 130,
+                launch_ms: 250,
+                bang_loud: 8,
+                bang_punch: 70,
+                bang_bass: 50,
+                torch: Torch {
+                    on: true,
+                    from: 65,
+                    burn: 1700,
+                    rpm: 30,
+                    bang: ALWAYS,
+                    bright: 75,
+                    flames: 3,
+                    size: 130,
+                    long: 170,
+                    low: 100,
+                    follow: 80,
+                    loud: 40,
+                    ..Torch::default()
+                },
+                ..silent
+            },
             _ => Self { preset, ..self },
         }
     }
     /// The page went from `self` to `now`: another preset brings its values, another value makes it Custom.
+    #[cfg(test)]
     pub fn edited(self, now: Self) -> Self {
+        self.edited_by(now, Self::choose)
+    }
+    /// `choose`: what each preset stands for.
+    pub fn edited_by(self, now: Self, choose: impl Fn(Self, i64) -> Self) -> Self {
         let mut now = Self { up: self.up.edited(now.up), down: self.down.edited(now.down), ..now };
         // A lift-off pops between these two, so one pushes the other along.
         if now.from <= now.until {
@@ -259,8 +364,8 @@ impl Config {
             }
         }
         if now.preset != self.preset {
-            now.choose(now.preset)
-        } else if now.stock() && now != now.choose(now.preset) {
+            choose(now, now.preset)
+        } else if now.stock() && now != choose(now, now.preset) {
             Self { preset: CUSTOM, ..now }
         } else {
             now
@@ -349,6 +454,9 @@ pub struct Input {
     pub gear: i32,
     /// The engine gets no fuel and isn't changing gears: with the pedal down that's the rev limiter.
     pub cut: bool,
+    /// The revs were on the rev limiter since the last tick, if only for one of the engine's steps of some 7 ms: the title's own
+    /// cuts are that short, and `cut` misses most of them.
+    pub there: bool,
     /// There is a gear above this one.
     pub higher: bool,
     /// It slides sideways.
@@ -430,6 +538,7 @@ pub struct Engine {
     change: Option<(bool, u64)>,
     burst: Option<Burst>,
     preview: bool,
+    torch: Burning,
     noise: u32,
 }
 
@@ -458,6 +567,7 @@ impl Default for Engine {
             change: None,
             burst: None,
             preview: false,
+            torch: Burning::default(),
             noise: 0x51f1_5ead,
         }
     }
@@ -480,6 +590,7 @@ impl Engine {
     fn stop(&mut self) {
         (self.begin, self.end, self.next) = (0, 0, 0);
         self.preview = false;
+        self.torch = Burning::default();
     }
     fn disarm(&mut self) {
         self.armed = false;
@@ -489,6 +600,31 @@ impl Engine {
     }
     pub fn previewing(&self) -> bool {
         self.preview
+    }
+    /// The torch's flame, while there is one.
+    pub fn fire(&self, c: &Config) -> Option<Fire> {
+        self.torch.fire(&c.torch, self.last, (self.falling(c) - self.stop) / (1.0 - self.stop))
+    }
+    /// The torch goes out, with a bang.
+    fn blow(&mut self, c: &Config, now: u64) -> Vec<Shot> {
+        if !self.torch.on() {
+            return vec![];
+        }
+        let vary = self.between(0.85, 1.15);
+        self.torch.out(&c.torch, now, vary);
+        let shot = self.make(c, Kind::Bang, now, 0.0);
+        // Never smaller than what it blows out.
+        vec![Shot { flame: shot.flame.max(0.013 * c.torch.size as f32).min(3.0), ..shot }]
+    }
+    /// It goes out, with or without one.
+    fn put_out(&mut self, c: &Config, now: u64, bang: bool) -> Vec<Shot> {
+        if bang {
+            return self.blow(c, now);
+        }
+        if self.torch.on() {
+            self.torch.out(&c.torch, now, 1.0);
+        }
+        vec![]
     }
     /// The title had no room for the last shot: a lift tries again right away.
     pub fn refused(&mut self) {
@@ -553,10 +689,15 @@ impl Engine {
         let rested = chance >= 1.0 || self.bang_at == 0 || now >= self.bang_at + rest as u64;
         self.roll() < 1.0 - (1.0 - chance).powf(scale) && rested
     }
-    /// Never so low that an idling engine pops on.
+    /// Where a lift begins: a torch has no upper level, its test comes down from high up.
+    fn upper(c: &Config) -> f32 {
+        if c.torches() { 0.95 } else { 0.01 * c.from as f32 }
+    }
+    /// And where it ends, never so low that an idling engine pops or burns on.
     fn floor(c: &Config, x: &Input) -> f32 {
         let idle = if x.redline > 0.0 { x.idle / x.redline } else { 0.0 };
-        (0.01 * c.until as f32).max(1.25 * idle).min(0.95)
+        let until = if c.torches() { c.torch.rpm } else { c.until };
+        (0.01 * until as f32).max(1.25 * idle).min(0.95)
     }
 
     /// `blocked`: the title is paused, fading or the car isn't driven. `test`: on a parked car only.
@@ -584,7 +725,14 @@ impl Engine {
                 Test::Lift => {
                     // As if the revs fell from the one level to the other.
                     (self.begin, self.next) = (now, now);
-                    self.end = now + (4500.0 * (0.01 * c.from as f32 - Self::floor(c, x)).max(0.05)) as u64;
+                    self.stop = Self::floor(c, x);
+                    self.end = now + (4500.0 * (Self::upper(c) - self.stop).max(0.05)) as u64;
+                    if c.torches() {
+                        // Its ignition too, and as long as it burns.
+                        let t = &c.torch;
+                        self.torch.again = now + t.rest as u64;
+                        self.end = self.end.max(now + (t.rest + if t.burn == 0 { 2500 } else { t.burn + 200 }) as u64);
+                    }
                     self.preview = true;
                 }
                 Test::Up | Test::Down => {
@@ -603,14 +751,25 @@ impl Engine {
         self.shifted(c, x, hot);
         self.lift(c, x, hot);
         self.stop = Self::floor(c, x);
-        if self.playing() && x.gas > 0.2 {
+        // One that burns goes out where it's set to; before it does, any touch keeps it from lighting.
+        let off = if c.torches() { (0.01 * c.torch.off as f32).min(0.97) } else { PRESSED };
+        if self.playing() && x.gas > if self.torch.on() { off } else { off.min(PRESSED) } {
+            // One that had only just begun is no more than a flash.
+            let brief = self.fire(c).is_none_or(|f| f.age < BRIEF);
+            let bang = self.put_out(c, now, !brief && c.torch.bang != NEVER);
             self.stop();
+            if !bang.is_empty() {
+                return bang;
+            }
         }
         if self.burst.is_some_and(|b| b.test && !x.parked()) {
             self.burst = None;
         }
         // A gear change's own pops go first.
         if self.burst.is_some() {
+            if self.torch.on() {
+                self.torch.out(&c.torch, now, 1.0); // that blew it out
+            }
             return self.volley(c, now, ms);
         }
         // The rev limiter, wherever and however the car is, and launch control.
@@ -706,39 +865,65 @@ impl Engine {
 
     /// The accelerator, then off it, however long either took.
     fn lift(&mut self, c: &Config, x: &Input, hot: f32) {
-        if !c.lift {
+        if !c.lift && !c.torches() {
             self.disarm();
             return self.stop();
         }
         // Never so little that it counts as let go, and flat out also with a trigger that doesn't quite reach its end.
-        self.armed |= x.gas >= (0.01 * c.arm as f32).clamp(0.1, 0.97);
+        let arm = (0.01 * if c.torches() { c.torch.arm } else { c.arm } as f32).clamp(0.1, 0.97);
+        self.armed |= x.gas >= arm;
         if !self.armed || x.gas > 0.08 {
             return;
         }
         self.disarm();
-        if hot <= 0.0 {
+        if hot <= 0.0 || (c.torches() && self.high < 0.01 * c.torch.from as f32) {
             return;
         }
         self.stop = Self::floor(c, x);
-        let from = 0.01 * c.from as f32;
+        let from = Self::upper(c);
         // Where it begins to fade: at the upper level, or below it where the pedal was let go.
         self.top = if self.revs > self.stop { self.revs.min(from) } else { from };
         (self.begin, self.end) = (x.time, OPEN_END);
         self.next = x.time + self.between(25.0, 80.0) as u64;
+        self.torch.spent = 0;
+        // "The ignition should take around 0.5 to 1 s so I can't spam it."
+        self.torch.again = x.time + (c.torch.rest as f32 * self.between(0.85, 1.15)) as u64;
     }
 
     /// A lift's next shot: as many a second at its end as at its start.
     fn sequence(&mut self, c: &Config, now: u64, hot: f32) -> Vec<Shot> {
+        // "While the torch is active I dont want to have the lift off pops playing."
+        let c = &if c.torches() { Config { gap: c.torch.gap, random: c.torch.random, bangs: c.torch.bangs, ..*c } } else { *c };
+        let bang = c.torch.bang != NEVER;
         if self.playing() && now >= self.end {
+            let bang = self.put_out(c, now, bang);
             self.stop();
+            return bang;
         }
         if !self.playing() {
             return vec![];
         }
         // Only between the two levels, and again whenever a gear change brings the revs back there.
-        if self.end == OPEN_END && (self.revs <= self.stop || self.revs > 0.01 * c.from as f32) {
+        let above = !c.torches() && self.revs > 0.01 * c.from as f32;
+        if self.end == OPEN_END && (self.revs <= self.stop || above) {
             self.next = self.next.max(now);
-            return vec![];
+            return self.put_out(c, now, c.torch.bang == ALWAYS);
+        }
+        // Not back and forth where it ends.
+        let high = self.falling(c) > self.stop + 0.04;
+        if c.torches() && now >= self.torch.again && !self.torch.on() && high {
+            if !self.torch.light(&c.torch, now) {
+                self.stop();
+                return vec![];
+            }
+            self.next = now + self.wait(c, 1.0, 1.0);
+        }
+        let lit = self.torch.on();
+        if lit && (!c.torches() || self.torch.over(now)) {
+            // "After set time the flame ends with a bang, and ignites only when I press throttle again."
+            let bang = self.put_out(c, now, bang);
+            self.stop();
+            return bang;
         }
         if now < self.next || !self.ready(now) {
             return vec![];
@@ -748,7 +933,8 @@ impl Engine {
         } else {
             (now - self.begin) as f32 / (self.end - self.begin) as f32
         };
-        let kind = if self.roll_bang(c, now, hot) {
+        // A bang would blow the torch out: only its own does.
+        let kind = if !lit && self.roll_bang(c, now, hot) {
             Kind::Bang
         } else if self.roll() < 0.5 {
             Kind::Pop
@@ -758,7 +944,19 @@ impl Engine {
         // From when this one was due, so that the frames in between don't add up.
         let due = if now < self.next + 50 { self.next } else { now };
         self.next = due + self.wait(c, 1.6 - 0.6 * hot, 1.0);
+        if c.torches() && c.torch.pops & if lit { 2 } else { 1 } == 0 {
+            return vec![];
+        }
         vec![self.make(c, kind, now, 0.4 * p.clamp(0.0, 1.0))]
+    }
+
+    /// The revs of a lift; the test's on a parked car fall only in the mind.
+    fn falling(&self, c: &Config) -> f32 {
+        if !self.preview {
+            return self.revs;
+        }
+        let (from, part) = (Self::upper(c), (self.last - self.begin) as f32 / (self.end - self.begin).max(1) as f32);
+        from + (self.stop - from) * part
     }
 
     /// Whether a pop another mod asks for now is for something this one answers.
@@ -774,7 +972,7 @@ impl Engine {
         } else if self.geared_at != 0 && x.time < self.geared_at + 1200 {
             c.gear(self.geared_up).sound != OFF
         } else {
-            c.lift
+            c.lift || c.torches()
         }
     }
 }
@@ -782,3 +980,18 @@ impl Engine {
 #[cfg(test)]
 #[path = "pops_tests.rs"]
 mod tests;
+
+/// The shots of one upshift with a brap, the first at 0 ms.
+#[cfg(test)]
+pub fn one_brap(c: &Config) -> Vec<Shot> {
+    let mut e = Engine::default();
+    let c = Config { up: shift(DSG, 50, BRAP, 8, 15), shifts: true, ..*c };
+    let mut x = Input { time: 1000, idle: 900.0, redline: 7000.0, rpm: 6500.0, gas: 1.0, gear: 2, speed: 20.0, ..Input::default() };
+    let mut out = vec![];
+    for i in 0..40 {
+        (x.time, x.gear) = (x.time + 10, if i < 5 { 2 } else { 3 });
+        out.extend(e.tick(&c, &x, false, None).into_iter().map(|s| (x.time + u64::from(s.wait), s)));
+    }
+    let first = out.first().map_or(0, |s| s.0);
+    out.into_iter().map(|(at, s)| Shot { wait: (at - first) as u32, ..s }).collect()
+}

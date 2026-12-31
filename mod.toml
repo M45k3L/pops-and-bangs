@@ -1,7 +1,7 @@
 name = "Pops & Bangs"
-version = "0.15.0"
+version = "0.18.0"
 author = "M45k3L"
-description = "Exhaust crackles, bangs, a DSG brap and flames on lift-off, gear changes, the rev limiter and launch control, a hard cut as fast as you set it, and fast shifts. Presets saved for each car; off until you pick one. RB + D-Pad Left or F7 opens the menu."
+description = "Exhaust pops, bangs, a DSG brap, flames and a burning torch on lift-off, gear changes, the rev limiter and launch control, a hard cut and fast shifts. Your own presets and a setup for each car; off until you pick one. RB + D-Pad Left or F7 opens the menu."
 library = "libpops_and_bangs.so"
 abi = "1.6"
 enabled = false

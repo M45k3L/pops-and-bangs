@@ -1,6 +1,6 @@
 [package]
 name = "pops-and-bangs"
-version = "0.15.0"
+version = "0.18.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -11,6 +11,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pengvin-mod = { path = "sdk/pengvin-mod" }
+
+[features]
+# Shows the title's flames one by one, for picking them. Never in a release.
+lab = []
 
 [profile.release]
 opt-level = 3

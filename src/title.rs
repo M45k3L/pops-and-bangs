@@ -3,6 +3,7 @@
 //! turbo or supercharger for `turbo`. Method from Kerosene's Drivetrain & Sound (MIT, ACDevkit;
 //! Daniel210191's #211).
 
+use crate::fit::Pipe;
 use std::mem::transmute;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -194,6 +195,11 @@ pub fn bounce(engine: usize, want: Option<Want>) -> Beats {
     beats
 }
 
+/// Whether the engine watched by `bounce` was on its limit since this was last asked.
+pub fn reached() -> bool {
+    BOUNCE.lock().is_ok_and(|mut b| b.there())
+}
+
 type Whine = extern "win64" fn(usize);
 
 static WHINE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -309,6 +315,135 @@ unsafe fn hold_back(sound: usize, ms: u32) {
     }
 }
 
+/// The gas flame's numbers before the torch changed them, and where it was then.
+#[derive(Clone, Debug)]
+pub struct Borrowed {
+    rule: usize,
+    was: Vec<(usize, u32)>,
+    /// How far it goes with the car meanwhile, and how fast it is, in percent.
+    pub set: [i64; 2],
+}
+/// The shortest and the longest time of an effect that ends by itself, in seconds.
+const LASTS: usize = 0x78;
+/// `ptxu_matrixweight:m_mtxweightkfp` and `ptxemitterrule:m_spawnrateoverdistkfp`.
+const GOES_ALONG: u32 = 0xe7af_1a2c;
+const PER_METRE: u32 = 0xe00e_5025;
+/// `ptxemitterrule:m_spawnrateovertimekfp` and `ptxu_colour:m_emissiveintensitykfp`.
+const PER_SECOND: u32 = 0x61c5_0318;
+const GLOWS: u32 = 0x8306_b23a;
+/// From here on a layer of the flame is the white cone at its start: that one glows 500, the fire behind it 1 and 2.
+const CONE: f32 = 100.0;
+/// What says how fast the fire is: `ptxemitterrule:m_speedscalarkfp` and `m_particlelifekfp`, `ptxu_acceleration:m_xyzminkfp` and
+/// `m_xyzmaxkfp`, `ptxu_animatetexture:m_animratekfp`.
+const FLIES: u32 = 0xc9fe_6abb;
+const LIVES: u32 = 0x9fc4_652b;
+const RISES: [u32; 2] = [0x30e3_27d4, 0x412a_554c];
+const FLICKERS: u32 = 0x2946_e76f;
+/// Where the values of a curve are, if it's the one called `name`: up to four numbers at each.
+///
+/// # Safety
+/// Under the host's guard.
+unsafe fn curve(at: usize, name: u32) -> Vec<usize> {
+    // SAFETY: guarded reads.
+    unsafe {
+        let (keys, n): (usize, u16) = (get(at, 0), get(at, 8));
+        if get::<[u32; 2]>(at, 0x20) != [name; 2] || !sane(keys) {
+            return vec![];
+        }
+        (0..n.min(16) as usize).map(|k| keys + 32 * k + 0x10).collect()
+    }
+}
+/// What to write where in the gas flame to make it a torch, see `borrow_gas`. `None`: it isn't built as expected.
+///
+/// # Safety
+/// Under the host's guard.
+unsafe fn fitted(rule: usize, along: f32, cone: bool, speed: f32) -> Option<Vec<(usize, u32)>> {
+    // SAFETY: guarded reads, of numbers found under their names.
+    unsafe {
+        let (events, n): (usize, u16) = (get(rule, 0x38), get(rule, 0x40));
+        if !sane(events) || n > 32 {
+            return None;
+        }
+        let mut new = vec![(rule + LASTS, get(rule, LASTS)), (rule + LASTS + 4, get(rule, LASTS + 4))];
+        for i in 0..n as usize {
+            let event: usize = get(events, 8 * i);
+            let (emitter, particle): (usize, usize) = if sane(event) { (get(event, 0x50), get(event, 0x58)) } else { (0, 0) };
+            if !sane(emitter) || !sane(particle) {
+                return None;
+            }
+            // Its count goes to none, the room for it stays.
+            if get::<[u32; 2]>(emitter, 0x90 + 0x20) == [PER_METRE; 2] && get::<u32>(emitter, 0x90 + 8) == 0x1_0001 {
+                new.push((emitter + 0x98, 0x1_0000));
+            }
+            let (parts, m): (usize, u16) = (get(particle, 0x188), get(particle, 0x190));
+            let parts: Vec<usize> = (0..if sane(parts) { m.min(32) as usize } else { 0 }).map(|k| get(parts, 8 * k)).filter(|p| sane(*p)).collect();
+            for at in parts.iter().flat_map(|p| curve(p + 0x10, GOES_ALONG)).flat_map(|at| [at, at + 4]) {
+                let own: f32 = get(at, 0);
+                if (0.0..=1.0).contains(&own) {
+                    new.push((at, own.max(along).to_bits()));
+                }
+            }
+            if !cone && parts.iter().any(|p| curve(p + 0x10, GLOWS).first().is_some_and(|at| get::<f32>(*at, 0) >= CONE)) {
+                // None of it is made any more.
+                new.extend(curve(emitter + 0x50, PER_SECOND).into_iter().flat_map(|at| [(at, 0), (at + 4, 0)]));
+                continue;
+            }
+            // The fire itself, the layers with moving pictures: the same way in another time, and as much of it in the air.
+            let pictures: Vec<usize> = parts.iter().flat_map(|p| curve(p + 0x10, FLICKERS)).collect();
+            if speed == 1.0 || pictures.is_empty() {
+                continue;
+            }
+            let mut times = |at: Vec<usize>, by: f32| {
+                for at in at.into_iter().flat_map(|at| [at, at + 4, at + 8]) {
+                    new.push((at, (get::<f32>(at, 0) * by).to_bits()));
+                }
+            };
+            times(pictures, speed);
+            times(curve(emitter + 0x50, PER_SECOND), speed);
+            times(curve(emitter + 0xd0, LIVES), 1.0 / speed);
+            times(curve(emitter + 0x150, FLIES), speed);
+            for p in parts.iter().filter(|p| get::<u32>(**p, 0x30) == RISES[0]) {
+                times(curve(p + 0x10, RISES[0]), speed * speed);
+                times(curve(p + 0x50, RISES[1]), speed * speed);
+            }
+        }
+        Some(new)
+    }
+}
+/// Where the title keeps an effect, looked up by name in all the effect files it has loaded.
+///
+/// # Safety
+/// Under the host's guard.
+unsafe fn effect_rule(base: usize, effect: u32) -> Option<usize> {
+    const FIND: usize = 0x0298_3b90;
+    const FIND_BYTES: [u8; 17] = [0x4c, 0x8b, 0x01, 0x0f, 0xb7, 0xc2, 0x48, 0x8d, 0x15, 0xa3, 0x80, 0x23, 0x05, 0x8b, 0x54, 0x82, 0x08];
+    const LIVE: usize = 0x07bb_bc00;
+    const BUSY: usize = 0x07bb_bc20;
+    const NAMES: usize = 0x07bb_bc48;
+    const FILES: usize = 0x07bb_c050;
+    // SAFETY: guarded reads.
+    unsafe {
+        if get::<[u8; 17]>(base, FIND) != FIND_BYTES {
+            return None;
+        }
+        (0..256).find_map(|i| {
+            let word = i / 64 * 8;
+            let there = (get::<u64>(base, LIVE + word) & !get::<u64>(base, BUSY + word)) >> (i % 64) & 1 != 0;
+            let file: usize = if there && get::<u32>(base, NAMES + 4 * i) != 0 { get(base, FILES + 8 * i) } else { 0 };
+            let list: usize = if sane(file) { get(file, 0x28) } else { 0 };
+            if !sane(list) {
+                return None;
+            }
+            let (names, n, rules, m): (usize, u16, usize, u16) = (get(list, 0x20), get(list, 0x28), get(list, 0x30), get(list, 0x38));
+            if n != m || n > 4096 || !sane(rules) || names < 0x1_0000 {
+                return None;
+            }
+            let k = (0..n as usize).find(|&k| get::<u32>(names, 4 * k) == effect)?;
+            Some(get::<usize>(rules, 8 * k)).filter(|r| sane(*r))
+        })
+    }
+}
+
 fn sane(p: usize) -> bool {
     (0x1_0000..0x8000_0000_0000).contains(&p) && p & 7 == 0
 }
@@ -346,7 +481,7 @@ const RPM: f32 = 9.549_297;
 impl Reading {
     /// The engine bouncing off `rpm`, once every `ms`.
     pub fn want(rpm: f32, ms: i64) -> Want {
-        Want { limit: rpm / RPM, span: ms as f32 }
+        Want { limit: rpm / RPM, span: ms as f32, rise: 0.5 }
     }
 }
 
@@ -429,8 +564,8 @@ impl Title {
         for (at, want) in SIGNATURES {
             let mut now = [0u8; 32];
             // SAFETY: `now` holds the length asked for.
-            let ok = unsafe { (more.original_bytes)(more.ctx, base + at, now.as_mut_ptr(), want.len()) }
-                || host.memory().read(base + at, &mut now[..want.len()]); // an older host
+            let ok =
+                unsafe { (more.original_bytes)(more.ctx, base + at, now.as_mut_ptr(), want.len()) } || host.memory().read(base + at, &mut now[..want.len()]); // an older host
             if !ok || now[..want.len()] != *want {
                 return Err(format!("the code at {at:#x} is {}", if ok { "different" } else { "unreadable" }));
             }
@@ -779,11 +914,7 @@ impl Title {
                     }
                     let real = |v: f32| if v > 0.0 && v <= 4.0 { v } else { 1.0 };
                     let top = real((5..=10).map(|i| curve(part + 0xa0, 0.1 * i as f32)).fold(0.0, f32::max));
-                    return Some(Blower {
-                        part,
-                        turbo,
-                        top,
-                    });
+                    return Some(Blower { part, turbo, top });
                 }
                 None
             }
@@ -807,10 +938,12 @@ impl Title {
 
 /// Bones an exhaust can have: exhaust, exhaust_2 … exhaust_16.
 const EXHAUSTS: [u32; 16] = [
-    0x80116e55, 0xb5a13fd0, 0xfee4d256, 0x111776bb, 0x63571b31, 0x7594bfac, 0xbf06529a, 0xd0ccf627, 0x1a618947, 0x9afe161a,
-    0xd6838d20, 0xe841b09c, 0xb228c46b, 0xc5ebebf1, 0x1f8b1f36, 0x31134246,
+    0x80116e55, 0xb5a13fd0, 0xfee4d256, 0x111776bb, 0x63571b31, 0x7594bfac, 0xbf06529a, 0xd0ccf627, 0x1a618947, 0x9afe161a, 0xd6838d20, 0xe841b09c, 0xb228c46b,
+    0xc5ebebf1, 0x1f8b1f36, 0x31134246,
 ];
 const CORE: u64 = 0xc27b_fea1;
+/// A gas tank that was shot: `ent_sht_dir_flame`.
+pub const GAS: u32 = 0xf9f1_245b;
 /// How big a coloured crackle is, of what the short flash would be.
 const SMALL: f32 = 0.45;
 /// The mod shop's "Exhaust Flames", and its parts that have a colour: the title's own numbers for them (1.0.2.1).
@@ -919,8 +1052,12 @@ impl Script {
         }
         ready
     }
-    /// Where the car's exhausts end, seen from the car, the outermost first.
+    #[cfg(feature = "lab")]
     pub fn exhausts(&self, car: [u64; 2]) -> Vec<[f32; 3]> {
+        self.outlets(car).into_iter().map(|f| f.1).collect()
+    }
+    /// Where the car's exhausts end, seen from the car, the outermost first, each with the number of its part of the car.
+    pub fn outlets(&self, car: [u64; 2]) -> Vec<(u32, [f32; 3])> {
         let mut found: Vec<(u32, [f32; 3])> = Vec::new();
         for name in EXHAUSTS {
             let bone = self.call::<1>(0x3893_edb1_4535_7016, &[car[0], car[1], u64::from(name)])[0] as u32;
@@ -936,7 +1073,66 @@ impl Script {
             }
         }
         found.sort_by(|a, b| b.1[0].abs().total_cmp(&a.1[0].abs()));
-        found.into_iter().map(|f| f.1).collect()
+        found
+    }
+    /// How a part of the car is turned, in radians; the last says how far to the left.
+    pub fn aside(&self, car: [u64; 2], part: u32) -> [f32; 3] {
+        vector(self.call(0xe3ed_b5dd_bde4_cb12, &[car[0], car[1], u64::from(part), 0, 2]))
+    }
+    /// Makes the title's gas flame fit for a car that drives: `set`, in percent, is how far its fire goes with the car, and how fast it flies out, to get as far as before. A tank stands, so
+    /// as made the jet stays behind where it was lit, and gets longer the faster the car is; all of the title's own exhaust flames
+    /// go along. Also no more of it with each metre, and without the white cone at the exhaust ("so only the orange flame stays")
+    /// unless `cone`. Returns what it was, for `give_back`.
+    pub fn borrow_gas(&self, set: [i64; 2], cone: bool) -> Option<Borrowed> {
+        let mut out: Option<Borrowed> = None;
+        let _ = self.0.memory_ext().run_guarded(|| {
+            // SAFETY: guarded reads; written only to numbers found under their names in this effect.
+            unsafe {
+                let Some(rule) = effect_rule(self.0.title_base(), GAS) else { return };
+                let Some(new) = fitted(rule, 0.01 * set[0] as f32, cone, 0.01 * set[1] as f32) else { return };
+                let was = new.iter().map(|&(at, _)| (at, get(at, 0))).collect();
+                new.iter().for_each(|&(at, v)| (at as *mut u32).write_unaligned(v));
+                out = Some(Borrowed { rule, was, set });
+            }
+        });
+        out
+    }
+    /// As the title made it.
+    pub fn give_back(&self, b: Borrowed) {
+        let _ = self.0.memory_ext().run_guarded(|| {
+            // SAFETY: guarded; the effect is still where it was when these were read there.
+            unsafe {
+                if effect_rule(self.0.title_base(), GAS) == Some(b.rule) {
+                    b.was.iter().for_each(|&(at, v)| (at as *mut u32).write_unaligned(v));
+                }
+            }
+        });
+    }
+    /// How long the gas flames lit from now on burn. `false`: they aren't loaded, or not as expected.
+    pub fn gas_lasts(&self, seconds: f32) -> bool {
+        let mut done = false;
+        let _ = self.0.memory_ext().run_guarded(|| {
+            // SAFETY: guarded reads; written only where the title keeps this effect's time, after its name was found there.
+            unsafe {
+                let Some(rule) = effect_rule(self.0.title_base(), GAS) else { return };
+                if get::<[f32; 2]>(rule, LASTS).iter().all(|v| (0.01..=60.0).contains(v)) {
+                    ((rule + LASTS) as *mut [f32; 2]).write_unaligned([seconds; 2]);
+                    done = true;
+                }
+            }
+        });
+        done
+    }
+    /// Lights the title's burning gas leak at `at`. As made it shoots straight up: `turn` is in radians, first over to the back
+    /// and then to the side.
+    pub fn jet(&self, car: [u64; 2], at: [f32; 3], turn: [f32; 3], scale: f32, alpha: f32, tint: Option<[u8; 3]>) {
+        self.faint(alpha);
+        if let Some(rgb) = tint {
+            self.call::<1>(0x9a88_5ca4_9f47_a412, &rgb.map(|c| u64::from((f32::from(c) / 255.0).to_bits())));
+        }
+        let (at, turn) = (cells(at), cells(turn));
+        self.call::<1>(0x3dcb_22ed_5ef2_4f80, &[CORE]);
+        self.call::<1>(0xeccb_f9de_a319_8df7, &[u64::from(GAS), car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0]);
     }
     /// Where the exhausts end in the world, their middle; and where the camera is, how it's turned, and whether it's in the car.
     pub fn hears(&self, car: [u64; 2]) -> Option<Heard> {
@@ -982,13 +1178,85 @@ impl Script {
         let part = self.call::<1>(0x5f92_5840_40af_fa8b, &[car[0], car[1], FLAME_SLOT])[0] as u32;
         if u64::from(part) == FLAME_SLOT || part == u32::MAX { 0 } else { part }
     }
+    /// `turn`: 90 makes what would rise point backwards.
+    #[cfg(feature = "lab")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(&self, effect: u32, car: [u64; 2], at: [f32; 3], back: f32, scale: f32, turn: f32, tint: Option<[u8; 3]>) -> Option<u32> {
+        let (at, turn) = (cells([at[0], at[1] - back, at[2]]), cells([turn, 0.0, 0.0]));
+        self.call::<1>(0x3dcb_22ed_5ef2_4f80, &[CORE]);
+        let args = [u64::from(effect), car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0];
+        let id = self.call::<1>(0x5841_bd56_08dd_ae5f, &args)[0] as u32;
+        if id as i32 <= 0 {
+            return None;
+        }
+        if let Some(rgb) = tint {
+            let [r, g, b] = rgb.map(|c| u64::from((f32::from(c) / 255.0).to_bits()));
+            self.call::<1>(0x9e39_ef33_dc67_8603, &[u64::from(id), r, g, b, 0]);
+        }
+        Some(id)
+    }
+    #[cfg(feature = "lab")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn once(&self, effect: u32, car: [u64; 2], at: [f32; 3], back: f32, scale: f32, turn: f32, tint: Option<[u8; 3]>) {
+        let (at, turn) = (cells([at[0], at[1] - back, at[2]]), cells([turn, 0.0, 0.0]));
+        self.call::<1>(0x3dcb_22ed_5ef2_4f80, &[CORE]);
+        if let Some(rgb) = tint {
+            self.call::<1>(0x9a88_5ca4_9f47_a412, &rgb.map(|c| u64::from((f32::from(c) / 255.0).to_bits())));
+        }
+        self.call::<1>(0xeccb_f9de_a319_8df7, &[u64::from(effect), car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0]);
+    }
+    #[cfg(feature = "lab")]
+    pub fn burns(&self, id: u32) -> bool {
+        self.yes(0x9e17_70d5_622a_500a, &[u64::from(id)])
+    }
+    #[cfg(feature = "lab")]
+    pub fn evolve(&self, id: u32, alpha: Option<f32>, evo: &[(u32, f32)]) {
+        let bits = |v: f32| u64::from(v.to_bits());
+        if let Some(alpha) = alpha {
+            self.call::<1>(0xdcb0_8fab_7787_9189, &[u64::from(id), bits(alpha)]);
+        }
+        for &(name, value) in evo {
+            self.call::<1>(0x4f05_327f_c98b_0c76, &[u64::from(id), u64::from(name), bits(value), 0]);
+        }
+    }
+    /// How strong the next flame is, 0 to 1. Only that one.
+    pub fn faint(&self, alpha: f32) {
+        self.call::<1>(0x3dcb_22ed_5ef2_4f80, &[CORE]);
+        self.call::<1>(0x58fd_9315_175c_a6c7, &[u64::from(alpha.to_bits())]);
+    }
+    /// Moves one that burns, seen from the car.
+    #[cfg(feature = "lab")]
+    pub fn carry(&self, id: u32, at: [f32; 3], back: f32, turn: f32, scale: f32, alpha: f32) {
+        let (at, turn) = (cells([at[0], at[1] - back, at[2]]), cells([turn, 0.0, 0.0]));
+        self.call::<1>(0x36b0_17c4_2c5b_56a0, &[u64::from(id), at[0], at[1], turn[0], turn[1]]);
+        self.torch_size(id, scale);
+        self.call::<1>(0xdcb0_8fab_7787_9189, &[u64::from(id), u64::from(alpha.to_bits())]);
+    }
+    /// Gone with all that is in the air.
+    #[cfg(feature = "lab")]
+    pub fn remove(&self, id: u32) {
+        self.douse(id);
+        self.call::<1>(0x8636_76d6_ba6a_670a, &[u64::from(id), 0]);
+    }
+    /// How big it burns from now on.
+    #[cfg(feature = "lab")]
+    pub fn torch_size(&self, id: u32, scale: f32) {
+        self.call::<1>(0x672f_6c48_e561_e3f2, &[u64::from(id), u64::from(scale.to_bits())]);
+    }
+    /// No more fire comes out; what is in the air burns away.
+    #[cfg(feature = "lab")]
+    pub fn douse(&self, id: u32) {
+        if self.yes(0x9e17_70d5_622a_500a, &[u64::from(id)]) {
+            self.call::<1>(0xf774_ecc4_dd68_f0c5, &[u64::from(id), 0]);
+        }
+    }
     /// `small`: the short flash of a quick gear change, as Kerosene can have it with its Native Lift. That one can't be
-    /// coloured: with a `tint` it's a small one of the title's flame for colours.
-    pub fn flame(&self, car: [u64; 2], at: [f32; 3], back: f32, scale: f32, small: bool, tint: Option<[u8; 3]>) {
+    /// coloured: with a `tint` it's a small one of the title's flame for colours. As made they shoot straight back.
+    pub fn flame(&self, car: [u64; 2], pipe: Pipe, scale: f32, small: bool, tint: Option<[u8; 3]>) {
         const FIRE: u64 = joaat("veh_exhaust_backfire") as u64;
         const FLASH: u64 = joaat("veh_exhaust_quickshift") as u64;
         const TINTED: u64 = joaat("veh_exhaust_backfire_tint") as u64;
-        let (at, turn) = (cells([at[0], at[1] - back, at[2]]), cells([0.0; 3]));
+        let (at, turn) = (cells(pipe.at), cells([pipe.down, 0.0, pipe.aside]));
         let (effect, scale) = match (tint, small) {
             (Some(_), true) => (TINTED, SMALL * scale),
             (Some(_), false) => (TINTED, scale),
@@ -1000,10 +1268,7 @@ impl Script {
             // For the next effect only.
             self.call::<1>(0x9a88_5ca4_9f47_a412, &rgb.map(|c| u64::from((f32::from(c) / 255.0).to_bits())));
         }
-        self.call::<1>(
-            0xeccb_f9de_a319_8df7,
-            &[effect, car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0],
-        );
+        self.call::<1>(0xeccb_f9de_a319_8df7, &[effect, car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0]);
     }
 }
 
@@ -1140,5 +1405,88 @@ mod tests {
         assert_eq!(std::thread::spawn(|| voice(voice_id(0x121a8c), 1, 2, 3, 4)).join().unwrap(), 0x121a8c);
         assert_eq!(HUSHED.load(Ordering::Relaxed), 1);
         HUSH.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod gas_tests {
+    use super::*;
+
+    /// Memory laid out like the title's, in one block of 8 byte words.
+    struct Fake(Vec<u64>);
+    impl Fake {
+        fn room(&mut self, bytes: usize) -> usize {
+            let at = self.0.len();
+            self.0.resize(at + bytes / 8, 0);
+            self.0.as_ptr() as usize + 8 * at
+        }
+        fn put<T: Copy>(&self, at: usize, v: T) {
+            assert!(at >= self.0.as_ptr() as usize && at + size_of::<T>() <= self.0.as_ptr() as usize + 8 * self.0.len());
+            // SAFETY: inside the block.
+            unsafe { (at as *mut T).write_unaligned(v) }
+        }
+        fn curve(&mut self, at: usize, name: u32, value: [f32; 3]) -> usize {
+            let keys = self.room(32);
+            self.put(at, keys);
+            self.put(at + 8, 0x1_0001_u32);
+            self.put(at + 0x20, [name; 2]);
+            self.put(keys + 0x10, value);
+            keys + 0x10
+        }
+        fn list(&mut self, at: usize, of: &[usize]) {
+            let list = self.room(8 * of.len());
+            self.put(at, list);
+            self.put(at + 8, of.len() as u16);
+            of.iter().enumerate().for_each(|(i, p)| self.put(list + 8 * i, *p));
+        }
+    }
+
+    #[test]
+    fn the_gas_flame_becomes_a_torch() {
+        let mut m = Fake(Vec::with_capacity(4096));
+        let rule = m.room(0x100);
+        let mut layer = |glow: f32, pictures: bool| {
+            let (event, emitter, particle) = (m.room(0x80), m.room(0x300), m.room(0x1a0));
+            m.put(event + 0x50, [emitter, particle]);
+            let made = m.curve(emitter + 0x50, PER_SECOND, [24.0, 24.0, 0.0]);
+            m.curve(emitter + 0x90, PER_METRE, [1.0, 2.0, 0.0]);
+            let lives = m.curve(emitter + 0xd0, LIVES, [0.4, 0.5, 0.0]);
+            let flies = m.curve(emitter + 0x150, FLIES, [5.5, 6.0, 0.0]);
+            let parts = [m.room(0x100), m.room(0x100), m.room(0x100), m.room(0x100)];
+            m.curve(parts[0] + 0x10, GLOWS, [glow, glow, 0.0]);
+            let along = m.curve(parts[1] + 0x10, GOES_ALONG, [0.4, 1.0, 0.0]);
+            let up = m.curve(parts[2] + 0x10, RISES[0], [0.0, 0.0, 10.0]);
+            let most = m.curve(parts[2] + 0x50, RISES[1], [0.0, 0.0, 12.0]);
+            let shows = m.curve(parts[3] + 0x10, if pictures { FLICKERS } else { 1 }, [60.0, 60.0, 0.0]);
+            m.list(particle + 0x188, &parts);
+            (event, [made, lives, flies, along, up + 8, most + 8, shows], emitter)
+        };
+        let (fire, light, cone) = (layer(1.0, true), layer(2.0, false), layer(500.0, false));
+        m.list(rule + 0x38, &[fire.0, light.0, cone.0]);
+        // SAFETY: all of it is in the block.
+        let now = |along, keep, speed| unsafe { fitted(rule, along, keep, speed) }.unwrap();
+        let of = |new: &[(usize, u32)], at: [usize; 7]| {
+            // SAFETY: as above.
+            at.map(|at| new.iter().find(|n| n.0 == at).map_or(unsafe { get::<f32>(at, 0) }, |n| f32::from_bits(n.1)))
+        };
+        let own = [24.0, 0.4, 5.5, 0.95, 10.0, 12.0, 60.0];
+        let usual = now(0.95, false, 1.0);
+        assert_eq!((of(&usual, fire.1), of(&usual, light.1)), (own, own));
+        assert_eq!(of(&usual, cone.1), [0.0, 0.4, 5.5, 0.95, 10.0, 12.0, 60.0], "none of the white cone");
+        assert!([fire.2, light.2, cone.2].iter().all(|e| usual.contains(&(e + 0x98, 0x1_0000))), "no more with each metre");
+        assert_eq!(of(&now(0.95, true, 1.0), cone.1), own);
+        assert_eq!([0.0, 0.3, 0.7, 1.0].map(|along| of(&now(along, false, 1.0), fire.1)[3]), [0.4, 0.4, 0.7, 1.0], "never less than the title's own");
+        for speed in [0.4, 0.5, 2.0] {
+            let new = now(0.95, false, speed);
+            let [made, lives, flies, _, up, _, shows] = of(&new, fire.1);
+            let near = |a: f32, b: f32| (a / b - 1.0).abs() < 1e-4;
+            // As far, as high, as many of them at once and as much of the pictures, in another time.
+            assert!(near(flies * lives, 2.2) && near(up * lives * lives, 1.6) && near(made * lives, 9.6) && near(shows * lives, 24.0), "{speed}");
+            assert!(near(flies, 5.5 * speed));
+            assert_eq!(of(&new, light.1), own, "its light is as it was");
+            let mut at: Vec<usize> = new.iter().map(|n| n.0).collect();
+            at.sort_unstable();
+            assert!(at.windows(2).all(|w| w[0] != w[1]), "nothing is changed twice");
+        }
     }
 }

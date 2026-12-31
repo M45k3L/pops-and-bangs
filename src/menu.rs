@@ -3,6 +3,7 @@
 
 use pengvin_mod::input::*;
 use pengvin_mod::overlay::Overlay;
+use std::borrow::Cow;
 
 pub const CHORD: u32 = PAD_RIGHT_SHOULDER | PAD_DPAD_LEFT;
 const DPAD: u32 = PAD_DPAD_UP | PAD_DPAD_DOWN | PAD_DPAD_LEFT | PAD_DPAD_RIGHT;
@@ -18,6 +19,28 @@ pub enum Press {
     Right,
     Select,
     Back,
+    /// Only while a name is typed.
+    Type(char),
+    Erase,
+}
+
+/// What a key types in a name: nothing that could mean something in the file.
+fn letter(vk: u8, shift: bool) -> Option<char> {
+    Some(match vk {
+        VK_A..=VK_Z if shift => vk as char,
+        VK_A..=VK_Z => (vk as char).to_ascii_lowercase(),
+        VK_1 if shift => '!',
+        VK_7 if shift => '&',
+        VK_0..=VK_9 if !shift => vk as char,
+        VK_NUMPAD0..=VK_NUMPAD9 => (vk - VK_NUMPAD0 + b'0') as char,
+        VK_SPACE => ' ',
+        0xbd if shift => '_',
+        0xbd | VK_SUBTRACT => '-',
+        0xbb if shift => '+',
+        VK_ADD => '+',
+        0xbe | VK_DECIMAL => '.',
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +68,8 @@ pub struct Buttons {
     pub guarded: u32,
     /// The last press came from a pad (its slot), not the keyboard.
     pub pad: Option<u32>,
+    /// A name is being typed: every key is the menu's.
+    pub typing: bool,
     slots: [Slot; 8],
 }
 
@@ -125,6 +150,24 @@ impl Buttons {
         s.kept | if self.open && ready { OWN } else { 0 }
     }
 
+    /// A key went down while a name is typed.
+    pub fn typed(&mut self, vk: u8, repeats: u16, shift: bool, ready: bool) -> bool {
+        // The F keys go on to do what they do.
+        if !self.open || !ready || !self.typing || (VK_F1..=VK_F12).contains(&vk) {
+            return false;
+        }
+        let press = match vk {
+            VK_RETURN => (repeats == 0).then_some(Press::Select),
+            VK_ESCAPE => (repeats == 0).then_some(Press::Back),
+            VK_BACK => Some(Press::Erase),
+            _ => letter(vk, shift).map(Press::Type),
+        };
+        if let Some(press) = press {
+            self.pad = None;
+            self.press(press);
+        }
+        true
+    }
     /// A key went down. `true`: it was the menu's.
     pub fn key(&mut self, vk: u8, repeats: u16, ready: bool) -> bool {
         if !self.open || !ready {
@@ -199,9 +242,7 @@ impl Default for Look {
 
 /// Kerosene's `settings.ini`: how its menu looks and what opens it. Returns its combo, its key and all buttons it guards.
 pub fn kerosene(ini: &str) -> (Look, u32, u8, u32) {
-    let combo = |text: &str| {
-        text.split('+').try_fold(0, |all, name| NAMES.iter().find(|n| n.1.eq_ignore_ascii_case(name.trim())).map(|n| all | n.0))
-    };
+    let combo = |text: &str| text.split('+').try_fold(0, |all, name| NAMES.iter().find(|n| n.1.eq_ignore_ascii_case(name.trim())).map(|n| all | n.0));
     let (mut look, mut themed) = (Look::default(), false);
     let (mut rival, mut key, mut guarded) = (PAD_RIGHT_SHOULDER | PAD_DPAD_UP, VK_F4, 0);
     for (name, value) in ini.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')) {
@@ -272,12 +313,15 @@ pub enum Cell {
     Link(String),
 }
 
+/// A row: its name, its help and its value.
+pub type Line = (Cow<'static, str>, &'static str, Cell);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub look: Look,
     pub title: &'static str,
     pub crumb: String,
-    pub rows: Vec<(&'static str, &'static str, Cell)>,
+    pub rows: Vec<Line>,
     pub place: Place,
     /// Two on the first line, three on the second.
     pub hints: [String; 5],
@@ -333,6 +377,10 @@ impl Pen<'_> {
         let (scale, line) = self.fonts[font];
         let y = middle + 0.339 * SIZES[font] * self.on.height - 0.78 * line;
         self.on.text(x, y, text, scale, colour(c), align);
+    }
+    /// How wide a value's box is: `usual`, or for revs what the longest of them needs, so that it stays while they change.
+    fn room(&self, value: &str, usual: f32) -> f32 {
+        if value.contains(" rpm (") { usual.max(self.width("88888 rpm (100%)", ROW) + self.px(24.0)) } else { usual }
     }
     fn arrow(&self, x: f32, middle: f32, right: bool, c: u32) {
         let (w, h) = (self.px(5.0), self.px(5.0));
@@ -426,7 +474,13 @@ impl Drawer {
             } else if i % 2 == 1 {
                 pen.rect(x, at, w, h, 0xffff_ff07);
             }
-            let ink = if matches!(cell, Cell::Locked(_)) { faded(DIM, 0x90) } else if chosen { CHOSEN } else { TEXT };
+            let ink = if matches!(cell, Cell::Locked(_)) {
+                faded(DIM, 0x90)
+            } else if chosen {
+                CHOSEN
+            } else {
+                TEXT
+            };
             let arrows = if chosen { accent } else { DIM };
             let end = match cell {
                 Cell::Switch(state) => {
@@ -442,14 +496,15 @@ impl Drawer {
                     tx - pen.px(48.0)
                 }
                 Cell::List(value) => {
-                    let bw = (0.104 * wide).min(w * 0.5);
+                    // A name can be long: the arrows make room for it.
+                    let bw = (0.104 * wide).max(pen.width(value, ROW) + pen.px(34.0)).min(w * 0.6);
                     pen.arrow(right - bw, middle, false, arrows);
                     pen.arrow(right - pen.px(5.0), middle, true, arrows);
                     pen.text(value, right - bw * 0.5, middle, ROW, ink, 1);
                     right - bw - pen.px(8.0)
                 }
                 Cell::Slider(value, along) => {
-                    let bw = (0.076 * wide).min(w * 0.4);
+                    let bw = pen.room(value, 0.076 * wide).min(w * 0.5);
                     let along = along.clamp(0.0, 1.0);
                     let end = |stop: bool| if stop { faded(arrows, 0x40) } else { arrows };
                     pen.arrow(right - bw, middle, false, end(along <= 0.0));
@@ -461,7 +516,7 @@ impl Drawer {
                     right - bw - pen.px(8.0)
                 }
                 Cell::Locked(value) => {
-                    let bw = (0.076 * wide).min(w * 0.4);
+                    let bw = pen.room(value, 0.076 * wide).min(w * 0.5);
                     pen.text(value, right - bw * 0.5, middle, ROW, ink, 1);
                     right - bw - pen.px(8.0)
                 }

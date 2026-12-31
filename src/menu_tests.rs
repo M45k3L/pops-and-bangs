@@ -121,7 +121,8 @@ fn keys() {
 
 #[test]
 fn kerosenes_settings() {
-    let (look, combo, key, guarded) = kerosene("# menu_pad=A+B\nmenu_pad=RB+Down\nmenu_x=0.6\nmenu_width=0.5\naccent=1\ntheme_file=\nmenu_key=auto\nclean_pad=none\nsearch_pad=LB+Y\n");
+    let (look, combo, key, guarded) =
+        kerosene("# menu_pad=A+B\nmenu_pad=RB+Down\nmenu_x=0.6\nmenu_width=0.5\naccent=1\ntheme_file=\nmenu_key=auto\nclean_pad=none\nsearch_pad=LB+Y\n");
     assert_eq!((look.x, look.width, look.accents), (0.5, 0.5, ACCENTS[1]));
     assert_eq!((combo, key, guarded), (RB | DOWN, VK_F4, RB | DOWN | PAD_LEFT_SHOULDER | PAD_Y));
     let (look, combo, key, _) = kerosene("menu_pad=auto\nmenu_key=F6\naccent=2\ntheme_file=dark.ini\nmenu_x=nan\n");
@@ -143,4 +144,26 @@ fn moving_and_stepping() {
     assert_eq!((step(1, (0, 1, 1), false, true), step(0, (0, 1, 1), false, false)), (0, 1));
     assert_eq!((step(4, (0, 4, 1), true, true), step(0, (0, 4, 1), true, false)), (0, 4));
     assert_eq!((step(5000, (300, 5000, 100), false, true), step(80, (45, 300, 5), false, false)), (5000, 75));
+}
+#[test]
+fn a_name_can_be_typed() {
+    let mut b = Buttons { open: true, typing: true, ..Buttons::default() };
+    for (vk, shift) in [(VK_S, true), (VK_K, false), (VK_Y, false), (VK_SPACE, false), (VK_3, false), (VK_NUMPAD0 + 7, false), (0xbd, false), (0xbd, true)] {
+        assert!(b.typed(vk, 0, shift, true));
+    }
+    let text: String = b.presses.drain(..).map(|p| if let Press::Type(c) = p { c } else { panic!("{p:?}") }).collect();
+    assert_eq!(text, "Sky 37-_");
+    // What means something in the file can't be typed, and still doesn't reach the title. The F keys do.
+    assert!(b.typed(0xdc, 0, true, true) && b.typed(VK_W, 0, false, true) && !b.typed(VK_F7, 0, false, true) && b.presses.len() == 1);
+    b.presses.clear();
+    // Held down: only erasing and letters go on.
+    for vk in [VK_BACK, VK_RETURN, VK_ESCAPE] {
+        b.typed(vk, 0, false, true);
+        b.typed(vk, 3, false, true);
+    }
+    assert_eq!(b.presses, [Press::Erase, Press::Erase, Press::Select, Press::Back]);
+    // Closed, or paused: all of them are the title's.
+    assert!(!b.typed(VK_W, 0, false, false));
+    b.open = false;
+    assert!(!b.typed(VK_W, 0, false, true));
 }
