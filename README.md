@@ -20,7 +20,7 @@ Exhaust pops, bangs, a DSG brap, flames and a burning torch for every car, tuned
 
 ## Preview
 
-**[Watch the full video on YouTube (7 minutes)](https://www.youtube.com/watch?v=aUdwufjPNZQ)**, or three short clips:
+**[Watch the full video on YouTube (7 min)](https://www.youtube.com/watch?v=aUdwufjPNZQ)**, or three short clips:
 
 Turn the sound on in the player, it may start muted.
 
