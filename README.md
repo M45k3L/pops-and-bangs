@@ -10,21 +10,17 @@ Exhaust crackles, bangs, a DSG brap and flames, with hard pops of its own or the
 
 Turn the sound on in the player, it may start muted.
 
-**On the rev limiter, then driving off (the flame colour comes from the mod shop)**
+**Setting the rev limiter in the menu, then driving off (the flame colour comes from the mod shop)**
 
-https://github.com/user-attachments/assets/897a52da-e853-467c-9d5f-e0db07cd3594
+https://github.com/user-attachments/assets/3eb713f5-f856-42cd-9537-14a64486eef0
 
-**Launch control with a slow hard cut, then the rev limiter**
+**From the city onto the highway**
 
-https://github.com/user-attachments/assets/3bf32b7b-d18b-4462-8c2c-f9d7ddcaf721
+https://github.com/user-attachments/assets/0bc68e8e-7765-4b8c-af91-f47b771135e5
 
-**A drive through the city**
+**Saving a preset while driving, then the rev limiter under a bridge**
 
-https://github.com/user-attachments/assets/9ffce73b-5dcf-4b83-8bac-45473d51f503
-
-**Another car on the highway, with the normal flames**
-
-https://github.com/user-attachments/assets/fe1a6063-18f3-4caf-a40c-67e71988c58a
+https://github.com/user-attachments/assets/fd4bb73b-d017-4991-af3e-c1e1bd9798e2
 
 ## Install
 
