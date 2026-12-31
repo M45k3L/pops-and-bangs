@@ -133,7 +133,7 @@ fn kerosenes_settings() {
 fn moving_and_stepping() {
     let mut p = Place::default();
     p.go(false, 20);
-    assert_eq!(p, Place { row: 19, top: 9 });
+    assert_eq!(p, Place { row: 19, top: 20 - VISIBLE });
     p.go(true, 20);
     assert_eq!(p, Place { row: 0, top: 0 });
     for _ in 0..VISIBLE {

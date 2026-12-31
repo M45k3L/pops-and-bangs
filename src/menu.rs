@@ -229,7 +229,7 @@ pub fn kerosene(ini: &str) -> (Look, u32, u8, u32) {
     (look, rival, key, guarded | rival)
 }
 
-pub const VISIBLE: usize = 11;
+pub const VISIBLE: usize = 14;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Place {
@@ -265,6 +265,8 @@ pub enum Cell {
     List(String),
     /// The value in words, and how far along it is.
     Slider(String, f32),
+    /// Can't be changed now.
+    Locked(String),
     Button,
     /// Leads to another page; what is set there in a word.
     Link(String),
@@ -424,7 +426,7 @@ impl Drawer {
             } else if i % 2 == 1 {
                 pen.rect(x, at, w, h, 0xffff_ff07);
             }
-            let ink = if chosen { CHOSEN } else { TEXT };
+            let ink = if matches!(cell, Cell::Locked(_)) { faded(DIM, 0x90) } else if chosen { CHOSEN } else { TEXT };
             let arrows = if chosen { accent } else { DIM };
             let end = match cell {
                 Cell::Switch(state) => {
@@ -456,6 +458,11 @@ impl Drawer {
                     let (bx, by, long) = (right - bw + pen.px(14.0), at + h - pen.px(5.0), bw - pen.px(28.0));
                     pen.rect(bx, by, long, pen.px(2.0), 0xffff_ff16);
                     pen.rect(bx, by, (long * along).max(pen.px(2.0)), pen.px(2.0), if chosen { accent } else { faded(accent, 0x70) });
+                    right - bw - pen.px(8.0)
+                }
+                Cell::Locked(value) => {
+                    let bw = (0.076 * wide).min(w * 0.4);
+                    pen.text(value, right - bw * 0.5, middle, ROW, ink, 1);
                     right - bw - pen.px(8.0)
                 }
                 Cell::Button => {

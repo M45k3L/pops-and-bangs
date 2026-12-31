@@ -1,5 +1,6 @@
 //! What the mod reads from and asks of the title, build 1.0.2.1: the player's car, its exhaust pop and the hook that
-//! picks which of the exhaust's sounds is played; and the hook that takes its fuel away for `fuel`. Method from Kerosene's Drivetrain & Sound (MIT, ACDevkit;
+//! picks which of the exhaust's sounds is played; the hook that takes its fuel away for `fuel`; and the one that spools up its
+//! turbo or supercharger for `turbo`. Method from Kerosene's Drivetrain & Sound (MIT, ACDevkit;
 //! Daniel210191's #211).
 
 use std::mem::transmute;
@@ -40,6 +41,22 @@ const SOUND_POOL: usize = 0xab7_3aa0;
 const FUEL: usize = 0x519_c830;
 const FUEL_BYTES: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xb0, 0, 0, 0];
 
+/// Once a frame for each turbo or supercharger near the player: works out how loud and high it whines.
+const WHINE: usize = 0xa9_f3f0;
+const WHINE_BYTES: [u8; 12] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0x28, 0x04, 0, 0];
+/// Finds a part of a car by its kind; what its settings' curves say.
+const PART: usize = 0x4dd_9c70;
+const CURVE: usize = 0x4d9_ff70;
+/// What tells the two kinds apart.
+const TURBO_TABLE: usize = 0x662_ef90;
+const CHARGER_TABLE: usize = 0x663_0570;
+const CODE_END: usize = 0x5f4_1000;
+/// In a turbo or supercharger: how much it whines now and the same as the title goes on with.
+const PART_LEVEL: usize = 0x68;
+const PART_SMOOTH: usize = 0x88;
+/// No sound at all, as a sound's name.
+const SILENCE: u32 = 0xe38f_cf16;
+
 /// The title's sounds are in six places like this, `PLACE` bytes apart, a sound `SOUND` bytes long.
 const PLACE: usize = 0x8ad0;
 const SOUND: usize = 0x260;
@@ -53,7 +70,7 @@ const VOICE_BYTES: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x
 const ECS: [u8; 13] = [0x89, 0xc8, 0x25, 0, 0, 0x3e, 0, 0x3d, 0, 0, 4, 0, 0x75];
 
 /// The first bytes of everything called here, and of the two places that take a request's loudness and pitch.
-const SIGNATURES: [(usize, &[u8]); 25] = [
+const SIGNATURES: [(usize, &[u8]); 32] = [
     (VOICE, &VOICE_BYTES),
     (EVENT, b"\x41\x57\x41\x56\x41\x54\x56\x57"),
     (REQUEST, b"\x56\x57\x48\x83\xec\x28\xc5\xfa"),
@@ -79,6 +96,14 @@ const SIGNATURES: [(usize, &[u8]); 25] = [
     (0x4a_7bba, b"\x0f\xbf\x96\x70\x02\x00\x00\x48\x89\xf9\xe8\x27\xb0\xc1\x04"),
     (0x4e6_3040, b"\xc5\xf9\x7e\xc8\x25\xff\xff\xff\x7f\x3d\xff\xff\x7f\x7f\x7f\x37"),
     (0x50c_2bf0, b"\x8b\x05\x36\xbc\x58\x02\x48\x8d\x04\x80\x48\xc1\xe0\x05\x66\x89\x94\x01\xc0\x03\x00\x00\xc3"),
+    (WHINE, &WHINE_BYTES),
+    (PART, b"\x48\x83\xec\x28\xe8\x17\x00\x00\x00\x48\x85\xc0"),
+    (CURVE, b"\x48\x8b\x41\x20\x48\x85\xc0\x0f\x84\x85\x00\x00\x00\x80\x79\x30\x04"),
+    // Where the title does what is done here: finds the part, its settings and the engine, keeps the level and the time.
+    (0x83_d711, b"\x48\x8b\x01\xff\x90\x60\x01\x00\x00\x48\x89\xc1\xba\x3e\x9f\xcb\x63"),
+    (0xa9_f42c, b"\x48\x8b\x49\x40\x48\x8b\x46\x48\x4c\x8b\x70\x10"),
+    (0xa9_f457, b"\x48\x8b\x40\x68\x83\x78\x18\x03"),
+    (0xa9_f4bc, b"\x48\x8d\x8e\x80\x00\x00\x00"),
 ];
 
 /// A family of engines: its backfire (what the title picks) and the exhaust-only pop in it, with their name hashes. The
@@ -167,6 +192,57 @@ pub fn bounce(engine: usize, want: Option<Want>) -> Beats {
     let beats = BOUNCE.lock().map_or(Beats::default(), |mut b| b.tick(want));
     BOUNCING.store(if want.is_some() { engine } else { 0 }, Ordering::Release);
     beats
+}
+
+type Whine = extern "win64" fn(usize);
+
+static WHINE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The part that spools up, 0 none.
+static SPOOLING: AtomicUsize = AtomicUsize::new(0);
+/// How much it should whine at least, as bits; below 0: it's the title's again, from this level on.
+static LEVEL: AtomicU32 = AtomicU32::new(0);
+/// The title's clock when the mod last said so, and where that clock is.
+static SAID: AtomicU32 = AtomicU32::new(0);
+static TIME: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs on the title's sound update: one comparison for all but the car on the launch.
+extern "win64" fn whine(part: usize) {
+    INSIDE.fetch_add(1, Ordering::AcqRel);
+    let original = WHINE_ORIGINAL.load(Ordering::Acquire);
+    if original != 0 {
+        // SAFETY: the host's way on to the title's function, with the argument it was called with.
+        unsafe { transmute::<usize, Whine>(original)(part) };
+    }
+    let time = TIME.load(Ordering::Acquire);
+    if part != 0 && time != 0 && part == SPOOLING.load(Ordering::Acquire) {
+        // SAFETY: the title just used this part, and only it does on this thread; its clock is always there.
+        unsafe {
+            let now = get::<u32>(time, 0);
+            let level = f32::from_bits(LEVEL.load(Ordering::Relaxed));
+            // If the mod has gone quiet it's the title's again too.
+            let late = now.wrapping_sub(SAID.load(Ordering::Relaxed)) > 500;
+            if !spool(part, if late { -level.abs() } else { level }) {
+                SPOOLING.store(0, Ordering::Release);
+            }
+        }
+    }
+    INSIDE.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// `false`: that was the last time.
+///
+/// # Safety
+/// `part` is a turbo or supercharger of the title's.
+unsafe fn spool(part: usize, level: f32) -> bool {
+    let write = |at: usize, v: u32| unsafe { ((part + at) as *mut u32).write_unaligned(v) };
+    // SAFETY: the caller's.
+    let own: f32 = unsafe { get(part, PART_LEVEL) };
+    let on = level > 0.0;
+    write(PART_LEVEL, if on { own.max(level) } else { -level }.to_bits());
+    if !on {
+        write(PART_SMOOTH, (-level).to_bits());
+    }
+    on
 }
 
 fn this_thread() -> usize {
@@ -293,6 +369,15 @@ pub enum Played {
 #[repr(C, align(16))]
 struct Request([u8; 0x3b0]);
 
+/// The turbo or supercharger of a car, as far as sound goes.
+#[derive(Clone, Copy, Debug)]
+pub struct Blower {
+    part: usize,
+    pub turbo: bool,
+    /// How much it whines at most, by itself.
+    pub top: f32,
+}
+
 /// Sounds one engine may have running before this mod waits, and before it stops adding copies.
 const CROWDED: u32 = 128;
 const BUSY: u32 = 40;
@@ -363,6 +448,12 @@ impl Title {
     pub fn hook_fuel(&self) -> Result<u64, u32> {
         self.install(FUEL, &FUEL_BYTES, fuel as Fuel as usize, &FUEL_ORIGINAL)
     }
+    /// For `spool`.
+    pub fn hook_whine(&self) -> Result<u64, u32> {
+        let handle = self.install(WHINE, &WHINE_BYTES, whine as Whine as usize, &WHINE_ORIGINAL)?;
+        TIME.store(self.base + CLOCK, Ordering::Release);
+        Ok(handle)
+    }
     /// `detour` must have the target's signature.
     fn install(&self, target: usize, bytes: &'static [u8], detour: usize, original: &'static AtomicUsize) -> Result<u64, u32> {
         let desc = DetourDesc {
@@ -388,6 +479,7 @@ impl Title {
         ASKING.store(0, Ordering::Release);
         HUSH.store(0, Ordering::Release);
         BOUNCING.store(0, Ordering::Release);
+        SPOOLING.store(0, Ordering::Release);
         // SAFETY: a live handle of this mod.
         unsafe { (api.remove)(api.ctx, handle) };
         let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -635,6 +727,82 @@ impl Title {
         ASKING.store(0, Ordering::Release);
         played.map_err(|_| ())
     }
+
+    /// Keeps the title from letting this car's engine backfire by itself for a moment: it waits 61 ms after the last one.
+    pub fn calm(&self, id: u32) {
+        let _ = self.host.memory_ext().run_guarded(|| {
+            // SAFETY: checked functions, guarded reads and the time of the last backfire, as the title writes it there.
+            unsafe {
+                let entity = self.one(ENTITY, id as usize);
+                let audio = if entity == 0 { 0 } else { self.one(AUDIO, entity) };
+                let engine: usize = if audio == 0 { 0 } else { get(audio, 0x68) };
+                if sane(engine) {
+                    ((engine + 0x210) as *mut u32).write_unaligned(get::<u32>(self.base, CLOCK));
+                }
+            }
+        });
+    }
+
+    /// The turbo or supercharger the car has now, `None` without one or with the engine off.
+    pub fn blower(&self, id: u32) -> Option<Blower> {
+        let found = self.host.memory_ext().run_guarded(|| {
+            // SAFETY: checked functions and guarded reads, found the way the title's own engine sound finds them.
+            unsafe {
+                let entity = self.one(ENTITY, id as usize);
+                let table: usize = if sane(entity) { get(entity, 0) } else { 0 };
+                let parts: usize = if sane(table) { get(table, 0x160) } else { 0 };
+                let audio = if table == 0 { 0 } else { self.one(AUDIO, entity) };
+                let engine: usize = if audio == 0 { 0 } else { get(audio, 0x68) };
+                if !(self.base + 0x1000..self.base + CODE_END).contains(&parts) || !sane(engine) || get::<u32>(engine, 0x18) == 3 {
+                    return None;
+                }
+                let parts = transmute::<usize, extern "win64" fn(usize) -> usize>(parts)(entity);
+                if !sane(parts) {
+                    return None;
+                }
+                let find = transmute::<usize, extern "win64" fn(usize, u32) -> usize>(self.base + PART);
+                let curve = transmute::<usize, extern "win64" fn(usize, f32) -> f32>(self.base + CURVE);
+                let name = |sound: u32| Some(self.one(SOUND_HASH, sound as usize) as u32).filter(|n| *n != SILENCE).unwrap_or(0);
+                for (kind, table, turbo) in [(joaat("turbo"), TURBO_TABLE, true), (joaat("supercharger"), CHARGER_TABLE, false)] {
+                    let part = find(parts, kind);
+                    if !sane(part) || get::<usize>(part, 0) != self.base + table || get::<usize>(part, 0x40) != entity {
+                        continue;
+                    }
+                    let own: usize = get(part, 0x48);
+                    let own: usize = if sane(own) { get(own, 0x10) } else { 0 };
+                    if own == 0 {
+                        continue;
+                    }
+                    // Every car can have the part, but one that isn't fitted has no sound.
+                    if name(get(own, 0x10)) == 0 {
+                        continue;
+                    }
+                    let real = |v: f32| if v > 0.0 && v <= 4.0 { v } else { 1.0 };
+                    let top = real((5..=10).map(|i| curve(part + 0xa0, 0.1 * i as f32)).fold(0.0, f32::max));
+                    return Some(Blower {
+                        part,
+                        turbo,
+                        top,
+                    });
+                }
+                None
+            }
+        });
+        found.ok().flatten()
+    }
+
+    /// It whines at least at `level` (1: all it can) from here on; or it's the title's again.
+    pub fn spool(&self, to: Option<(&Blower, f32)>) {
+        if let Some((b, level)) = to {
+            let mut now = [0u8; 4];
+            self.host.memory().read(self.base + CLOCK, &mut now);
+            SAID.store(u32::from_le_bytes(now), Ordering::Relaxed);
+            LEVEL.store((level.clamp(0.01, 1.0) * b.top).to_bits(), Ordering::Relaxed);
+            SPOOLING.store(b.part, Ordering::Release);
+        } else if SPOOLING.load(Ordering::Acquire) != 0 {
+            LEVEL.store((-f32::from_bits(LEVEL.load(Ordering::Relaxed)).abs()).to_bits(), Ordering::Relaxed);
+        }
+    }
 }
 
 /// Bones an exhaust can have: exhaust, exhaust_2 … exhaust_16.
@@ -643,6 +811,27 @@ const EXHAUSTS: [u32; 16] = [
     0xd6838d20, 0xe841b09c, 0xb228c46b, 0xc5ebebf1, 0x1f8b1f36, 0x31134246,
 ];
 const CORE: u64 = 0xc27b_fea1;
+/// How big a coloured crackle is, of what the short flash would be.
+const SMALL: f32 = 0.45;
+/// The mod shop's "Exhaust Flames", and its parts that have a colour: the title's own numbers for them (1.0.2.1).
+const FLAME_SLOT: u64 = 0x2a1b_3fe0;
+const TINTS: [(u32, &str, [u8; 3]); 11] = [
+    (0x1b92_1e98, "pink", [255, 145, 212]),
+    (0x1f7c_6f61, "green", [69, 255, 47]),
+    (0x4b04_cc43, "purple", [142, 0, 255]),
+    (0x5760_579b, "blue", [0, 0, 255]),
+    (0x7da6_ac13, "hot pink", [255, 0, 255]),
+    (0x8c94_ad51, "red", [255, 0, 0]),
+    (0x9c6d_de50, "lime green", [156, 255, 0]),
+    (0xac33_f140, "cyan", [0, 255, 255]),
+    (0xb7a8_aecb, "violet", [238, 130, 238]),
+    (0xd680_efa0, "white", [255, 255, 255]),
+    (0xf8cc_c62d, "yellow", [255, 217, 0]),
+];
+/// The name and colour of a part of that kind. `None`: the plain flame.
+pub fn tint(part: u32) -> Option<(&'static str, [u8; 3])> {
+    TINTS.iter().find(|t| t.0 == part).map(|t| (t.1, t.2))
+}
 
 const fn joaat(name: &str) -> u32 {
     let (b, mut h, mut i) = (name.as_bytes(), 0u32, 0);
@@ -656,6 +845,9 @@ const fn joaat(name: &str) -> u32 {
     h ^= h >> 11;
     h.wrapping_add(h << 15)
 }
+
+/// The camera and its heading, the exhausts, and whether the camera is in the car.
+pub type Heard = ([f32; 3], f32, [f32; 3], bool);
 
 /// The title's script calls. Script thread only.
 #[derive(Clone, Copy)]
@@ -746,13 +938,71 @@ impl Script {
         found.sort_by(|a, b| b.1[0].abs().total_cmp(&a.1[0].abs()));
         found.into_iter().map(|f| f.1).collect()
     }
-    pub fn flame(&self, car: [u64; 2], at: [f32; 3], back: f32, scale: f32) {
+    /// Where the exhausts end in the world, their middle; and where the camera is, how it's turned, and whether it's in the car.
+    pub fn hears(&self, car: [u64; 2]) -> Option<Heard> {
+        let from = self.call::<2>(0xf467_a691_a6ac_dfdf, &[]);
+        // Radians, the heading last.
+        let heading = vector(self.call(0xa7d6_a859_fdad_2d4a, &[2]))[2];
+        let mut ends: Vec<[f32; 3]> = Vec::new();
+        for name in EXHAUSTS.into_iter().take(4) {
+            let bone = self.call::<1>(0x3893_edb1_4535_7016, &[car[0], car[1], u64::from(name)])[0] as u32;
+            if bone as i32 > 0 {
+                ends.push(vector(self.call(0xcb97_e35a_7d30_5af1, &[car[0], car[1], u64::from(bone)])));
+            }
+        }
+        if from == [0; 2] || ends.is_empty() {
+            return None;
+        }
+        let at = [0, 1, 2].map(|i| ends.iter().map(|e| e[i]).sum::<f32>() / ends.len() as f32);
+        let [side, ahead, up] = vector(self.call(0xd365_1963_b683_94e5, &[car[0], car[1], from[0], from[1]]));
+        Some((vector(from), heading, at, side.abs() < 0.9 && ahead.abs() < 1.9 && up.abs() < 1.1))
+    }
+    /// The first wall from a place in a direction, up to `far` metres, and which way it faces. Buildings and the ground only.
+    pub fn wall(&self, car: [u64; 2], from: [f32; 3], way: [f32; 3], far: f32) -> Option<([f32; 3], [f32; 3])> {
+        #[repr(C, align(16))]
+        #[derive(Default)]
+        struct Out {
+            hit: [u64; 4],
+            at: [f32; 8],
+            faces: [f32; 8],
+            what: [u64; 4],
+        }
+        let (a, b) = (cells(from), cells([0, 1, 2].map(|i| from[i] + far * way[i])));
+        let test = self.call::<1>(0x5ce1_aa79_c886_f927, &[a[0], a[1], b[0], b[1], 1, car[0], car[1], 7])[0] as u32;
+        if test == 0 {
+            return None;
+        }
+        let mut o = Out::default();
+        let to = [(&raw mut o.hit) as u64, (&raw mut o.at) as u64, (&raw mut o.faces) as u64, (&raw mut o.what) as u64];
+        self.call::<1>(0xaef7_04e2_1217_5383, &[u64::from(test), to[0], to[1], to[2], to[3], 0]);
+        (o.hit[0] & 0xff != 0).then_some(([o.at[0], o.at[1], o.at[2]], [o.faces[0], o.faces[1], o.faces[2]]))
+    }
+    /// The part fitted under "Exhaust Flames", 0 none.
+    pub fn flame_part(&self, car: [u64; 2]) -> u32 {
+        let part = self.call::<1>(0x5f92_5840_40af_fa8b, &[car[0], car[1], FLAME_SLOT])[0] as u32;
+        if u64::from(part) == FLAME_SLOT || part == u32::MAX { 0 } else { part }
+    }
+    /// `small`: the short flash of a quick gear change, as Kerosene can have it with its Native Lift. That one can't be
+    /// coloured: with a `tint` it's a small one of the title's flame for colours.
+    pub fn flame(&self, car: [u64; 2], at: [f32; 3], back: f32, scale: f32, small: bool, tint: Option<[u8; 3]>) {
         const FIRE: u64 = joaat("veh_exhaust_backfire") as u64;
+        const FLASH: u64 = joaat("veh_exhaust_quickshift") as u64;
+        const TINTED: u64 = joaat("veh_exhaust_backfire_tint") as u64;
         let (at, turn) = (cells([at[0], at[1] - back, at[2]]), cells([0.0; 3]));
+        let (effect, scale) = match (tint, small) {
+            (Some(_), true) => (TINTED, SMALL * scale),
+            (Some(_), false) => (TINTED, scale),
+            (None, true) => (FLASH, scale),
+            (None, false) => (FIRE, scale),
+        };
         self.call::<1>(0x3dcb_22ed_5ef2_4f80, &[CORE]);
+        if let Some(rgb) = tint {
+            // For the next effect only.
+            self.call::<1>(0x9a88_5ca4_9f47_a412, &rgb.map(|c| u64::from((f32::from(c) / 255.0).to_bits())));
+        }
         self.call::<1>(
             0xeccb_f9de_a319_8df7,
-            &[FIRE, car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0],
+            &[effect, car[0], car[1], at[0], at[1], turn[0], turn[1], u64::from(scale.to_bits()), 0, 0, 0, 0, 0],
         );
     }
 }
@@ -773,6 +1023,8 @@ mod tests {
     #[test]
     fn names_and_vectors() {
         assert_eq!(joaat("turbo"), 0x63cb_9f3e);
+        assert_eq!((joaat("veh_exhaust_backfire"), joaat("veh_exhaust_backfire_tint")), (0x2ef7_0754, 0x7fd4_59ea), "both in the title's list");
+        assert_eq!((tint(0x7da6_ac13), tint(0), tint(0x7546_30e6)), (Some(("hot pink", [255, 0, 255])), None, None));
         assert_eq!(joaat("Exhaust"), EXHAUSTS[0]);
         assert_eq!(joaat("exhaust_16"), EXHAUSTS[15]);
         assert_eq!(vector(cells([1.5, -2.0, 0.25])), [1.5, -2.0, 0.25]);
@@ -808,6 +1060,41 @@ mod tests {
         assert_eq!(bounce(0x1000, want), [Some(10), None]);
         bounce(0x1000, None);
         assert_eq!(torque(0x1000, over), 100.005);
+    }
+
+    extern "win64" fn hum(part: usize) {
+        // SAFETY: the test's own values.
+        unsafe { ((part + PART_LEVEL) as *mut f32).write(0.4) };
+    }
+
+    #[test]
+    fn the_launch_spools_up_one_part_and_gives_it_back() {
+        WHINE_ORIGINAL.store(hum as Whine as usize, Ordering::Release);
+        let clock = Box::new(10_000u32);
+        TIME.store(std::ptr::from_ref(&*clock) as usize, Ordering::Release);
+        let mut parts = [[0u32; 0x60]; 2];
+        let at = [0, 1].map(|i: usize| parts[i].as_mut_ptr() as usize);
+        let run = |i: usize| {
+            whine(at[i]);
+            // SAFETY: inside `parts`.
+            unsafe { (get::<f32>(at[i], PART_LEVEL), get::<f32>(at[i], PART_SMOOTH)) }
+        };
+        let want = |level: f32, said: u32| {
+            LEVEL.store(level.to_bits(), Ordering::Relaxed);
+            SAID.store(said, Ordering::Relaxed);
+            SPOOLING.store(at[0], Ordering::Release);
+        };
+        assert_eq!(run(0), (0.4, 0.0), "nothing asked for");
+        want(0.9, 9_990);
+        assert_eq!((run(0), run(1)), ((0.9, 0.0), (0.4, 0.0)), "only the one");
+        want(0.2, 9_990);
+        assert_eq!(run(0).0, 0.4, "never less than by itself");
+        want(-0.9, 9_990);
+        assert_eq!(run(0), (0.9, 0.9), "the title goes on from there");
+        assert_eq!(run(0), (0.4, 0.9), "it's the title's");
+        want(0.8, 9_000);
+        assert_eq!((run(0), run(0)), ((0.8, 0.8), (0.4, 0.8)), "the mod has gone quiet");
+        TIME.store(0, Ordering::Release);
     }
 
     #[test]

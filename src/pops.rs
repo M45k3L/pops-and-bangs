@@ -3,18 +3,28 @@
 use crate::fuel::Beats;
 
 pub const OFF: i64 = 0;
-pub const MILD: i64 = 1;
-pub const STAGE_2: i64 = 2;
-pub const FULL_SEND: i64 = 3;
-pub const CUSTOM: i64 = 4;
+pub const FULL_SEND: i64 = 1;
+pub const CUSTOM: i64 = 2;
+/// After Custom, so that the numbers in files from before stay right.
+pub const BOMBA: i64 = 3;
+pub const MID: i64 = 4;
+pub const SOFT: i64 = 5;
 pub const NO_FLAMES: i64 = 0;
 pub const BANG_FLAMES: i64 = 1;
 pub const ALL_FLAMES: i64 = 2;
-/// What a gear change sounds like; 0 (`OFF`) nothing.
-pub const POPS: i64 = 1;
-pub const BANGS: i64 = 2;
-pub const BANG_POPS: i64 = 3;
-pub const BRAP: i64 = 4;
+/// What a gear change sounds like; 0 (`OFF`) nothing. Two ready-made ones, and the player's own.
+pub const DSG: i64 = 1;
+pub const ONE_BANG: i64 = 2;
+pub const OWN: i64 = 3;
+/// And what that is made of.
+pub const POPS: i64 = 0;
+pub const BANGS: i64 = 1;
+pub const BANG_POPS: i64 = 2;
+pub const BRAP: i64 = 3;
+/// The brap was "just right" with this, and stays so whatever is set for pops and bangs.
+const BRAP_LOUD: i64 = 6;
+/// The punch at which pops and bangs sound as they were made: softer below, harder above.
+pub const AS_MADE: i64 = 50;
 
 /// Milliseconds between two shots, except in a gear change's burst.
 pub const SHORTEST: u64 = 45;
@@ -28,27 +38,39 @@ const OPEN_END: u64 = u64::MAX;
 /// What gear changes in one direction sound like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shift {
-    /// `OFF`, `POPS`, `BANGS`, `BANG_POPS` or `BRAP`.
+    /// `OFF`, `DSG`, `ONE_BANG` or `OWN`.
     pub sound: i64,
     /// Only from here, percent of redline.
     pub rpm: i64,
+    /// `OWN`'s: `POPS`, `BANGS`, `BANG_POPS` or `BRAP`, how many, and
+    pub mix: i64,
     pub count: i64,
     /// Milliseconds from one to the next.
     pub gap: i64,
 }
-const fn shift(sound: i64, rpm: i64, count: i64, gap: i64) -> Shift {
-    Shift { sound, rpm, count, gap }
+const fn shift(sound: i64, rpm: i64, mix: i64, count: i64, gap: i64) -> Shift {
+    Shift { sound, rpm, mix, count, gap }
 }
 impl Shift {
-    /// A brap is many pops close together, anything else a few further apart: with the sound chosen, both come along
-    /// unless they were changed too.
+    /// With what it really plays.
+    pub fn played(self) -> Self {
+        match self.sound {
+            DSG => Self { mix: BRAP, count: 8, gap: 15, ..self },
+            ONE_BANG => Self { mix: BANGS, count: 1, gap: 60, ..self },
+            _ => self,
+        }
+    }
+    /// What it's made of can be changed for `OWN` only, and is kept while another one is on.
     fn edited(self, now: Self) -> Self {
-        if (self.sound == BRAP) == (now.sound == BRAP) || (now.count, now.gap) != (self.count, self.gap) {
-            now
-        } else if now.sound == BRAP {
-            Self { count: 8, gap: 15, ..now }
-        } else {
-            Self { count: 3, gap: 60, ..now }
+        if now.sound == OWN { now } else { Self { mix: self.mix, count: self.count, gap: self.gap, ..now } }
+    }
+    /// Up to 0.14.3 `sound` was one of five: nothing, pops, bangs, a bang and pops, a brap.
+    pub fn was(self, sound: i64) -> Self {
+        match (sound, self.count, self.gap) {
+            (..=OFF, ..) => Self { sound: OFF, ..self },
+            (4, 8, 15) => Self { sound: DSG, mix: BRAP, ..self },
+            (2, 1, _) => Self { sound: ONE_BANG, mix: BANGS, ..self },
+            _ => Self { sound: OWN, mix: (sound - 1).min(BRAP), ..self },
         }
     }
 }
@@ -67,16 +89,18 @@ pub struct Config {
     pub hard: i64,
     pub hard_ms: i64,
     pub launch_ms: i64,
+    /// Launch control spools up the car's turbo or supercharger.
+    pub turbo: bool,
     /// The automatic changes gears at once.
     pub fast: bool,
+    /// Off: gear changes are silent, whatever `up` and `down` say.
+    pub shifts: bool,
     pub up: Shift,
     pub down: Shift,
     /// Only after driving hard; off: always.
     pub warm: bool,
     /// Crackles use the exhaust's sharp layer alone.
     pub sharp: bool,
-    /// Bangs get its bass layer a second time.
-    pub bass: bool,
     /// A lift pops while the revs are between this and `until`, both in percent of redline. `from` is the higher.
     pub from: i64,
     pub until: i64,
@@ -84,15 +108,19 @@ pub struct Config {
     /// How far from `gap` each wait may be, in percent of it: 0 even, 100 from none to twice as long.
     pub random: i64,
     pub bangs: i64,
-    /// Of everything but the bangs, which have `bang_loud`.
+    /// Of pops and crackles; bangs have `bang_loud`, and a brap is always as loud.
     pub loud: i64,
     pub bang_loud: i64,
-    pub depth: i64,
+    /// How hard they hit, in percent: `AS_MADE`, softer or harder.
+    pub pop_punch: i64,
+    pub bang_punch: i64,
+    /// A deep thump under every bang, in percent.
+    pub bang_bass: i64,
     pub flames: i64,
     pub flame_size: i64,
 }
 
-/// Stage 2's values, switched off.
+/// Nothing set yet: off. A setting missing in an older file has its value from here.
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -105,21 +133,24 @@ impl Default for Config {
             hard: 0,
             hard_ms: 100,
             launch_ms: 100,
+            turbo: true,
             fast: false,
-            up: shift(BANG_POPS, 50, 3, 60),
-            down: shift(POPS, 50, 4, 80),
+            shifts: true,
+            up: shift(OWN, 50, BANG_POPS, 3, 60),
+            down: shift(OWN, 50, POPS, 4, 80),
             warm: true,
             sharp: true,
-            bass: false,
             from: 100,
             until: 35,
             gap: 80,
             random: 25,
-            bangs: 18,
+            bangs: 20,
             loud: 0,
             bang_loud: 0,
-            depth: 4,
-            flames: BANG_FLAMES,
+            pop_punch: AS_MADE,
+            bang_punch: AS_MADE,
+            bang_bass: 0,
+            flames: ALL_FLAMES,
             flame_size: 100,
         }
     }
@@ -130,54 +161,89 @@ impl Config {
         self.preset != OFF
     }
     pub fn loudness(&self, kind: Kind) -> i64 {
-        if kind == Kind::Bang { self.bang_loud } else { self.loud }
+        match kind {
+            Kind::Bang => self.bang_loud,
+            Kind::Brap => BRAP_LOUD,
+            Kind::Pop | Kind::Crackle => self.loud,
+        }
+    }
+    /// What a gear change plays.
+    pub fn gear(&self, up: bool) -> Shift {
+        let shift = if up { self.up } else { self.down }.played();
+        Shift { sound: if self.shifts { shift.sound } else { OFF }, ..shift }
     }
     pub fn stock(&self) -> bool {
-        (MILD..=FULL_SEND).contains(&self.preset)
+        !matches!(self.preset, OFF | CUSTOM)
     }
-    /// This sound in a car that drives as `other`'s.
-    pub fn driving(self, other: &Self) -> Self {
-        let Self { hold, hold_rpm, hard, hard_ms, launch_ms, fast, .. } = *other;
-        Self { hold, hold_rpm, hard, hard_ms, launch_ms, fast, ..self }
+    /// Whether only the preset's name may differ.
+    pub fn same(&self, other: &Self) -> bool {
+        Self { preset: other.preset, ..*self } == *other
     }
-    pub fn sounds_like(&self, other: &Self) -> bool {
-        Self { preset: other.preset, ..self.driving(other) } == *other
-    }
-    /// What a preset stands for. Off and Custom keep the values as they are. Presets are about sound: how the car drives
-    /// stays as it is.
+    /// What a preset stands for. Off and Custom keep the values as they are; the others are setups of the player's own, all of it.
     pub fn choose(self, preset: i64) -> Self {
-        let preset = preset.clamp(OFF, CUSTOM);
-        let base = Self { preset, ..Self::default() }.driving(&self);
+        let preset = preset.clamp(OFF, SOFT);
+        let full = Self {
+            preset,
+            lift: true,
+            arm: 100,
+            from: 90,
+            until: 60,
+            gap: 300,
+            random: 100,
+            bangs: 25,
+            shifts: true,
+            up: shift(DSG, 90, BRAP, 8, 15),
+            down: shift(ONE_BANG, 80, BANGS, 1, 60),
+            limiter: true,
+            hold: true,
+            hold_rpm: 60,
+            hard: 3,
+            hard_ms: 190,
+            launch_ms: 190,
+            turbo: true,
+            fast: true,
+            warm: false,
+            sharp: false,
+            loud: 0,
+            bang_loud: 0,
+            pop_punch: AS_MADE,
+            bang_punch: AS_MADE,
+            bang_bass: 0,
+            flames: ALL_FLAMES,
+            flame_size: 150,
+        };
         match preset {
-            MILD => Self {
-                up: shift(OFF, 60, 2, 80),
-                down: shift(OFF, 60, 2, 80),
-                limiter: false,
-                until: 50,
-                gap: 110,
-                bangs: 4,
-                loud: -4,
-                bang_loud: -4,
-                depth: 2,
-                flames: NO_FLAMES,
-                ..base
-            },
-            STAGE_2 => base,
-            FULL_SEND => Self {
-                warm: false,
-                bass: true,
-                up: shift(BRAP, 40, 8, 15),
-                down: shift(BANG_POPS, 40, 6, 60),
-                until: 25,
-                gap: 60,
+            FULL_SEND => full,
+            // Longer lift-offs with louder pops, and a faster hard cut on the limiter than on the launch.
+            BOMBA => Self {
+                until: 40,
                 bangs: 35,
-                loud: 4,
-                bang_loud: 4,
-                depth: 6,
-                flames: ALL_FLAMES,
-                flame_size: 150,
-                ..base
+                down: shift(OWN, 65, POPS, 1, 60),
+                hard_ms: 80,
+                launch_ms: 210,
+                turbo: false,
+                loud: 12,
+                bang_bass: 20,
+                flame_size: 120,
+                ..full
             },
+            // A few pops, now and then a bang, one pop for a gear change.
+            MID => Self {
+                gap: 505,
+                random: 90,
+                bangs: 10,
+                up: shift(OWN, 80, POPS, 1, 15),
+                down: shift(OWN, 80, POPS, 1, 15),
+                hard: 2,
+                hard_ms: 80,
+                launch_ms: 220,
+                turbo: false,
+                fast: false,
+                loud: 3,
+                ..full
+            },
+            // The same without bangs, and nothing holds the revs for a launch.
+            SOFT => Self { preset, bangs: 0, hold: false, hard: 1, hard_ms: 160, ..self.choose(MID) },
             _ => Self { preset, ..self },
         }
     }
@@ -218,12 +284,23 @@ pub struct Shot {
     pub db: f32,
     /// 1200 an octave, below zero is deeper.
     pub cents: i32,
-    /// 0 none, 1 the title's own size.
+    /// 0 none, 1 the title's own size. A crackle's is another one, see `small`.
     pub flame: f32,
     /// Milliseconds from now until it sounds.
     pub wait: u32,
     /// No more copies than this: where pops go on and on the title's places for sounds would run out, and some be lost.
     pub most: u32,
+}
+
+impl Shot {
+    /// Whether its flame is the title's short flash of a quick gear change, not that of a backfire.
+    pub fn small(&self) -> bool {
+        self.kind == Kind::Crackle
+    }
+    /// Which of two flames is seen when both come at once.
+    pub fn outshines(&self, other: &Self) -> bool {
+        (!self.small(), self.flame) > (!other.small(), other.flame)
+    }
 }
 
 /// How many copies of a sound to start at once for `db` more than its own level, and the level of each. A single one
@@ -435,27 +512,26 @@ impl Engine {
     }
     fn make(&mut self, c: &Config, kind: Kind, now: u64, progress: f32) -> Shot {
         let loud = c.loudness(kind) as f32;
-        let depth = c.depth as f32;
         let every = c.flames == ALL_FLAMES;
         let (db, cents, flame) = match kind {
             Kind::Bang => {
                 self.bang_at = now;
                 let db = loud + 5.0 + self.between(0.0, 1.5) - 2.0 * progress;
-                (db, -100.0 * depth + self.between(-80.0, 80.0), if c.flames == NO_FLAMES { 0.0 } else { 1.25 })
+                (db, self.between(-80.0, 80.0), if c.flames == NO_FLAMES { 0.0 } else { 1.25 })
             }
             Kind::Pop => {
                 let db = loud + self.between(-2.0, 1.5) - 5.0 * progress;
-                (db, -20.0 * depth + self.between(-200.0, 150.0), if every { 0.75 } else { 0.0 })
+                (db, -40.0 + self.between(-200.0, 150.0), if every { 0.8 } else { 0.0 })
             }
             Kind::Crackle => {
                 let db = loud - 4.0 + self.between(-3.0, 2.0) - 5.0 * progress;
-                (db, self.between(-150.0, 350.0), if every { 0.45 } else { 0.0 })
+                (db, self.between(-100.0, 200.0), if every { 0.8 } else { 0.0 })
             }
             Kind::Brap => {
                 // The pops' own sound and pitch. Swells for a moment, then dies away and falls.
                 let db = loud + 1.0 + if progress < 0.25 { 12.0 * progress - 3.0 } else { -8.0 * (progress - 0.25) };
                 let flame = if progress > 0.0 || c.flames == NO_FLAMES { 0.0 } else { 1.0 };
-                (db, -20.0 * depth - 150.0 * progress + self.between(-40.0, 40.0), flame)
+                (db, -40.0 - 150.0 * progress + self.between(-40.0, 40.0), flame)
             }
         };
         let flame = (flame * 0.01 * c.flame_size as f32 * self.between(0.85, 1.15)).min(3.0);
@@ -512,7 +588,7 @@ impl Engine {
                     self.preview = true;
                 }
                 Test::Up | Test::Down => {
-                    let shift = if test == Test::Up { c.up } else { c.down };
+                    let shift = c.gear(test == Test::Up);
                     self.burst = Some(Burst { shift, done: 0, next: now as f64, test: true });
                 }
             }
@@ -573,7 +649,7 @@ impl Engine {
     fn shifted(&mut self, c: &Config, x: &Input, hot: f32) {
         let now = x.time;
         let Some((up, until)) = self.change else { return };
-        let shift = if up { c.up } else { c.down };
+        let shift = c.gear(up);
         // Up a gear only under power.
         let quiet = shift.sound == OFF || hot <= 0.0 || (self.shift_at != 0 && now < self.shift_at + 150) || (up && x.gas < 0.3);
         if !quiet && self.high >= 0.01 * shift.rpm as f32 {
@@ -596,7 +672,7 @@ impl Engine {
         let mut out = vec![];
         while b.done < b.shift.count && b.next < end {
             let progress = b.done as f32 / (b.shift.count - 1).max(1) as f32;
-            let (kind, progress) = match b.shift.sound {
+            let (kind, progress) = match b.shift.mix {
                 BRAP => (Kind::Brap, progress),
                 BANGS => (Kind::Bang, 0.5 * progress),
                 BANG_POPS if b.done == 0 => (Kind::Bang, 0.0),
@@ -696,7 +772,7 @@ impl Engine {
         } else if x.held() {
             false
         } else if self.geared_at != 0 && x.time < self.geared_at + 1200 {
-            (if self.geared_up { c.up } else { c.down }).sound != OFF
+            c.gear(self.geared_up).sound != OFF
         } else {
             c.lift
         }

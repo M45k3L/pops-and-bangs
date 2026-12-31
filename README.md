@@ -1,6 +1,6 @@
 # Pops & Bangs
 
-Exhaust crackles, bangs, a DSG brap and flames, made with the game's own exhaust sounds.
+Exhaust crackles, bangs, a DSG brap and flames, with hard pops of its own or the game's exhaust sounds.
 
 - **Disclaimer: vibecoded** Written with AI (Claude), tested by driving around.
 - **Works on its own.** Kerosene is not needed, and both can be on together.
@@ -10,21 +10,21 @@ Exhaust crackles, bangs, a DSG brap and flames, made with the game's own exhaust
 
 Turn the sound on in the player, it may start muted.
 
-**Lift-off at night**
+**On the rev limiter, then driving off (the flame colour comes from the mod shop)**
 
-https://github.com/user-attachments/assets/ed48a126-2ed6-4bee-a725-6ec4ab3c9909
+https://github.com/user-attachments/assets/897a52da-e853-467c-9d5f-e0db07cd3594
 
-**Launch control, then driving off**
+**Launch control with a slow hard cut, then the rev limiter**
 
-https://github.com/user-attachments/assets/162619e6-e235-4ec8-978a-ab90c21d8ac4
+https://github.com/user-attachments/assets/3bf32b7b-d18b-4462-8c2c-f9d7ddcaf721
 
-**On the rev limiter**
+**A drive through the city**
 
-https://github.com/user-attachments/assets/c02a8adb-2eb2-48c0-b227-b81fa3226f94
+https://github.com/user-attachments/assets/9ffce73b-5dcf-4b83-8bac-45473d51f503
 
-**Changing the hard cut length in the menu (the menu has changed a little since)**
+**Another car on the highway, with the normal flames**
 
-https://github.com/user-attachments/assets/9fd5be2b-89fe-46a7-9ce8-5e985b32ab31
+https://github.com/user-attachments/assets/fe1a6063-18f3-4caf-a40c-67e71988c58a
 
 ## Install
 
@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/9fd5be2b-89fe-46a7-9ce8-5e985b32ab31
 
 - Turn the mod on, start the game and get in a car.
 - Open the menu with **RB + D-Pad Left** or **F7** and pick a **Preset**.
-- Change any sound setting and the preset becomes **Custom**, your own setup.
+- Change any setting and the preset becomes **Custom**, your own setup.
 - The menu explains every setting at the bottom.
 
 ## The menu
@@ -57,14 +57,39 @@ https://github.com/user-attachments/assets/9fd5be2b-89fe-46a7-9ce8-5e985b32ab31
 ## Cars and presets
 
 - Every car (model and plate) has its own settings from the first change you make in it.
-- Each car keeps its Custom setup while you try other presets. Pick Custom to get it back.
-- Change a sound setting on another preset and a new Custom replaces the old one.
-- Launch control, the hard cut and fast shifts stay as they are with every preset.
+- **Full Send** is a whole setup: deep bangs, a DSG brap, launch control, a hard cut and fast shifts.
+- **Bomba** is another one: longer lift-offs, louder pops and a faster hard cut on the rev limiter.
+- **Mid** is the calm one: a few pops, rarely a bang, one pop on each shift and no fast shifts.
+- **Soft** is Mid without bangs and launch control, for an everyday car.
+- Each car keeps its Custom setup while you try these. Pick Custom to get it back.
+- Change a setting on one of them and a new Custom replaces the old one.
 - The settings above are those of the car you were in last, or of all other cars if you were on foot.
+
+## Shift sounds
+
+- **Shift sounds** turns upshifts and downshifts off and on together, and keeps what you picked.
+- **DSG brap** and **Single bang** are ready-made. The brap always sounds the same, however loud pops are.
+- **Custom** is your own: pops, bangs, both or a brap, how many and how close together.
+- The three Custom settings can only be changed in the menu while the sound is on Custom.
+
+## Sound
+
+- Pops, bangs and crackles are the mod's own. The game's sound isn't used unless you ask for it.
+- **Pop punch** and **Bang punch** set how hard they hit: 0 is soft and muffled, 100 a hard, sharp crack.
+- **Bang bass** adds a deep thump under every bang.
+- **Outdoor echo** is what comes back after a pop: from the open air, and off the real walls around the car.
+- **Original game pop** also plays the game's own pop. The game puts an echo on that one, as in a big hall.
+
+## Flames
+
+- **All:** each sound has its own, a short flash for a crackle, a flame for a pop, a big one for a bang.
+- **Bangs only** and **Off** are there too, and **Flame size** scales them all.
+- Fit coloured **Exhaust Flames** in the game's mod shop and all of the mod's flames have that colour.
 
 ## Limiter and launch control
 
 - **Launch control:** hold handbrake + accelerator, let go of the handbrake to launch.
+- A turbo or supercharger spools up while you hold it. **Turbo in launch control** turns this off.
 - Hold the brake as well and the engine revs to its limiter instead.
 - **Hard cut** makes the revs bounce, with a pop on every bounce, as fast as you set it.
 - With an upshift sound on, a straight pull waits 1.5 seconds on the limiter before it pops.

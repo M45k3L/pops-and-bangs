@@ -1,7 +1,7 @@
 //! Pops & Bangs: exhaust crackles, bangs and flames with the title's own exhaust sounds (`pops` the rules, `title` what
 //! is read and played, `book` each car's own settings, `menu` the menu over the running title). It only reads the car, except
-//! for `launch` control, which eases the controller's trigger, `fuel`, the hard cut, and `quick` shifts, which finish the title's
-//! own gear changes.
+//! for `launch` control, which eases the controller's trigger and spools up the `turbo`, `fuel`, the hard cut, and `quick`
+//! shifts, which finish the title's own gear changes.
 //! Other mods may drive it.
 
 mod book;
@@ -9,9 +9,12 @@ mod fuel;
 mod launch;
 mod menu;
 mod pops;
+mod punch;
 mod quick;
 mod rows;
+mod street;
 mod title;
+mod turbo;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -29,15 +32,21 @@ use fuel::{BOUNCE, Beats, Want};
 use launch::{Hold, Limiter, Rival, STEADY};
 use menu::{Buttons, Drawer, Look, Place, Press, View};
 use pops::{Config, Engine, Input, Kind, NO_FLAMES, OFF, Shot, Test};
+use punch::{Around, Ear, Punch};
 use quick::{Act, Quick};
 use rows::*;
-use title::{Layer, Outcome, Played, Reading, Script, Start, Title};
+use street::Street;
+use title::{Heard, Layer, Outcome, Played, Reading, Script, Start, Title};
+use turbo::Turbo;
 
 #[derive(Default)]
 struct Page {
     rows: Vec<ConfigId>,
     quiet_others: Option<ConfigId>,
     flame_back: Option<ConfigId>,
+    timing: Option<ConfigId>,
+    echo: Option<ConfigId>,
+    game: Option<ConfigId>,
 }
 
 #[derive(Default)]
@@ -58,7 +67,10 @@ struct Flash {
     looked: u64,
     /// Still to come, two a tick.
     left: Vec<[f32; 3]>,
-    scale: f32,
+    of: Option<Shot>,
+    /// The mod shop's exhaust flames on this car, and their colour.
+    part: Option<u32>,
+    tint: Option<[u8; 3]>,
 }
 
 #[derive(Default)]
@@ -76,6 +88,13 @@ struct State {
     /// The hard cut's hook, and how often it was tried.
     fuel: Option<u64>,
     tried: u32,
+    /// The turbo's, too, and how far it has spooled up.
+    whine: Option<u64>,
+    asked: u32,
+    turbo: Turbo,
+    /// The walls around the car, and how often the log said what they do.
+    street: Street,
+    echoed: [u32; 2],
     /// How long the hard cut's bounces are while it's at work, 0: it isn't. And how often the log said how it went.
     bouncing: i64,
     told: u32,
@@ -116,6 +135,8 @@ struct PopsAndBangs {
     host: Host,
     started: Instant,
     title: Option<Title>,
+    /// The hard front of the pops, once the mod runs.
+    punch: Option<Punch>,
     page: Mutex<Page>,
     pressed: AtomicU32,
     state: Mutex<State>,
@@ -376,7 +397,12 @@ impl PopsAndBangs {
     /// The chosen row one step on. `select`: A or Enter, which leaves numbers alone.
     fn turn(&self, page: &Page, st: &mut State, up: bool, select: bool, now: u64) {
         let c = self.host.config();
-        match PAGES[st.sheet].rows.get(st.places[st.sheet].row).copied() {
+        let row = PAGES[st.sheet].rows.get(st.places[st.sheet].row).copied();
+        let who = st.seat.as_ref().and_then(|s| s.who.as_deref()).unwrap_or_default();
+        if row.is_some_and(|row| rows::locked(row, &values(&st.book.of(who)), page.game.map_or(0, |id| c.get_int(id)))) {
+            return;
+        }
+        match row {
             // Not with a direction: held, it would go on to change what is there.
             Some(Row::Open(sheet)) if select => (st.sheet, st.places[sheet]) = (sheet, Place::default()),
             Some(Row::Set(key)) => {
@@ -400,6 +426,21 @@ impl PopsAndBangs {
                     c.set_int(id, menu::step(c.get_int(id), BACK_RANGE, false, up));
                 }
             }
+            Some(Row::Timing) => {
+                if let Some(id) = page.timing.filter(|_| !select) {
+                    c.set_int(id, menu::step(c.get_int(id), TIMING_RANGE, false, up));
+                }
+            }
+            Some(Row::Echo) => {
+                if let Some(id) = page.echo.filter(|_| !select) {
+                    c.set_int(id, menu::step(c.get_int(id), ECHO_RANGE, false, up));
+                }
+            }
+            Some(Row::Game) => {
+                if let Some(id) = page.game.filter(|_| !select) {
+                    c.set_int(id, menu::step(c.get_int(id), GAME_RANGE, false, up));
+                }
+            }
             Some(Row::Quiet) => {
                 if let Some(id) = page.quiet_others {
                     c.set_bool(id, !c.get_bool(id));
@@ -416,7 +457,10 @@ impl PopsAndBangs {
         let who = st.seat.as_ref().map(|s| s.who.as_deref());
         let v = values(&st.book.of(who.flatten().unwrap_or("")));
         let back = page.flame_back.map_or(0, |id| c.get_int(id));
-        let rows = rows::cells(st.sheet, &v, back, page.quiet_others.is_some_and(|id| c.get_bool(id)), st.redline);
+        let timing = page.timing.map_or(0, |id| c.get_int(id));
+        let echo = page.echo.map_or(100, |id| c.get_int(id));
+        let game = page.game.map_or(0, |id| c.get_int(id));
+        let rows = rows::cells(st.sheet, &v, [back, timing, echo, game], page.quiet_others.is_some_and(|id| c.get_bool(id)), st.redline);
         let crumb = match who {
             None => "On foot · settings for every other car".into(),
             Some(None) => "Reading this car...".into(),
@@ -444,7 +488,22 @@ impl PopsAndBangs {
         View { look: st.look, title: PAGES[st.sheet].title, crumb, rows, place: st.places[st.sheet], hints }
     }
 
-    fn shoot(&self, title: &Title, st: &mut State, id: u32, c: &Config, shot: &Shot) -> bool {
+    /// A pop: the punch, which is `heard` from there, and `game` percent of the title's own sound behind it.
+    #[allow(clippy::too_many_arguments)]
+    fn shoot(&self, title: &Title, st: &mut State, id: u32, c: &Config, shot: &Shot, heard: Option<Heard>, (shift, echo, game): (i64, i64, i64)) -> bool {
+        let level = punch::level(c, shot);
+        // A brap is always the mod's own alone.
+        let game = if shot.kind == Kind::Brap { 0 } else { game };
+        let punch = self.punch.as_ref().filter(|p| level > 0.0 && p.works());
+        if let (Some(punch), 0) = (punch, game) {
+            self.punch(punch, st, c, shot, level, heard, (shift, echo));
+            return true;
+        }
+        // Its own sound is soft and trails after: it stays behind.
+        let full = *shot;
+        let behind = if shot.kind == Kind::Bang { 6.0 } else { 3.0 };
+        let less = if punch.is_none() { 0.0 } else { behind - 20.0 * (0.01 * game as f64).log10() as f32 };
+        let shot = &Shot { db: shot.db - less, ..full };
         let mut layer = title::layer(shot.kind, c.sharp);
         let start = |room: f32, most: u32| {
             let (copies, db) = pops::copies(shot.db, room, most);
@@ -457,7 +516,7 @@ impl PopsAndBangs {
             layer = Layer::Both;
             played = title.play(id, layer, how);
         }
-        if played.is_ok_and(|o| o.played == Played::Pop) && shot.kind == Kind::Bang && c.bass {
+        if played.is_ok_and(|o| o.played == Played::Pop) && shot.kind == Kind::Bang && c.bang_bass > 0 {
             // The bass half is mixed about 8 dB lower: that much more fits in each copy.
             let bass = title.play(id, Layer::Bass, start(6.0, most));
             played = played.and_then(|o| bass.map(|_| o));
@@ -485,7 +544,33 @@ impl PopsAndBangs {
                 if waits { "" } else { " refused" },
             ));
         }
+        // Where the title only has no room for it the punch still comes.
+        if let Some(punch) = punch.filter(|_| played != Played::No || free <= 100) {
+            self.punch(punch, st, c, &full, level, heard, (shift, echo));
+            return true;
+        }
         played != Played::No
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn punch(&self, punch: &Punch, st: &mut State, c: &Config, shot: &Shot, level: f32, heard: Option<Heard>, (shift, echo): (i64, i64)) {
+        let ear = heard.map_or(Ear { left: 0.7, right: 0.7, treble: 20_000.0 }, |(from, heading, at, inside)| punch::ear(from, heading, at, inside));
+        // "id say 120 sounds the best": the player's 120 is 100 now.
+        let echo = 0.012 * echo as f32;
+        let echoes = heard.map_or_else(Vec::new, |h| st.street.echoes(shot.kind, echo, h, self.now()));
+        let around = Around { ear, echoes: &echoes, open: echo, long: st.street.built_up(self.now()) };
+        punch.play(shot, level, 0.01 * c.bang_bass as f32, &around, shift);
+        let bit = 1 << (24 + shot.kind as u32);
+        if st.said & bit == 0 {
+            st.said |= bit;
+            self.info(&format!("punch: {:?} at {:+.1} dB, {:+} cents", shot.kind, 20.0 * f64::from(level).log10(), shot.cents));
+        }
+        // Those with walls and those without are counted apart: on the open road the log would be full before the first street.
+        let walls = st.street.distances().iter().any(|&far| far >= 0);
+        if shot.kind == Kind::Bang && st.echoed[usize::from(walls)] < if walls { 80 } else { 10 } {
+            st.echoed[usize::from(walls)] += 1;
+            let list: Vec<String> = echoes.iter().map(|e| format!("{:.0} ms {:.2}/{:.2}", e.wait, e.ear.left, e.ear.right)).collect();
+            self.info(&format!("street: walls at {:?} m{}, echoes {}", st.street.distances(), if around.long { ", built up" } else { "" }, if list.is_empty() { "none".into() } else { list.join(", ") }));
+        }
     }
 
     /// What Kerosene does to this car. Looked up again now and then, as its menu changes it.
@@ -521,19 +606,27 @@ impl PopsAndBangs {
 
     fn burn(&self, script: Script, st: &mut State, car: [u64; 2], shot: Option<&Shot>, back: f32, now: u64) {
         let f = &mut st.flash;
-        if let Some(shot) = shot.filter(|s| s.flame > 0.0 && (f.left.is_empty() || s.flame > f.scale)) {
+        if let Some(shot) = shot.filter(|s| s.flame > 0.0 && (f.left.is_empty() || f.of.is_none_or(|o| s.outshines(&o)))) {
             if !script.flames_ready() {
                 return;
             }
             if f.looked == 0 || now >= f.looked + 2000 {
                 f.exhausts = script.exhausts(car);
                 f.looked = now;
+                let part = script.flame_part(car);
+                if f.part != Some(part) {
+                    f.part = Some(part);
+                    let tint = title::tint(part);
+                    f.tint = tint.map(|t| t.1);
+                    self.info(&format!("flames: part {part:08x} from the mod shop, {}", tint.map_or("the plain colour", |t| t.0)));
+                }
             }
-            f.scale = shot.flame.clamp(0.2, 3.0);
+            f.of = Some(*shot);
             f.left = f.exhausts.clone();
         }
+        let Some(of) = f.of else { return };
         for at in f.left.drain(..f.left.len().min(2)) {
-            script.flame(car, at, back, f.scale);
+            script.flame(car, at, back, of.flame.clamp(0.2, 3.0), of.small(), f.tint);
         }
     }
 
@@ -562,6 +655,27 @@ impl PopsAndBangs {
         title::bounce(engine, want)
     }
 
+    /// The turbo of the car on the launch spools up, `launch`: how long this tick is, and dips with each of the engine's beats.
+    fn spool(&self, title: &Title, st: &mut State, c: &Config, x: &Input, launch: Option<f32>) {
+        let Some(ms) = launch.filter(|_| c.turbo && st.whine.is_some()) else {
+            st.turbo = Turbo::default();
+            return title.spool(None);
+        };
+        let found = st.seat.as_ref().and_then(|s| title.blower(s.id));
+        if st.said & 1 << 21 == 0 {
+            st.said |= 1 << 21;
+            self.info(&match found {
+                Some(b) => format!("launch control spools up its {}: whine up to {:.2}", if b.turbo { "turbo" } else { "supercharger" }, b.top),
+                None => "launch control: this car has no turbo or supercharger".into(),
+            });
+        }
+        let Some(b) = found else { return title.spool(None) };
+        for _ in x.beats.into_iter().flatten() {
+            st.turbo.bounce(x.span);
+        }
+        title.spool(Some((&b, st.turbo.tick(ms))));
+    }
+
     fn drive(&self, page: &Page, st: &mut State, pressed: u32, driving: bool, now: u64) {
         let (Some(title), script) = (&self.title, Script(self.host)) else { return };
         let test = match pressed & TESTS {
@@ -572,9 +686,10 @@ impl PopsAndBangs {
             _ => Some(Test::Lift),
         };
         let ms = now.saturating_sub(std::mem::replace(&mut st.driven, now)) as f32;
+        let tell = |why: &str| self.host.toast(&format!("Pops & Bangs: {why}"), 4000);
         let sorry = |why: &str| {
             if test.is_some() {
-                self.host.toast(&format!("Pops & Bangs: {why}"), 4000);
+                tell(why);
             }
         };
         // One tick without the clock moving is no pause, and a stutter isn't either.
@@ -587,17 +702,26 @@ impl PopsAndBangs {
             st.quick = Quick::default();
             st.flash.left.clear();
             title.hush(false);
+            title.spool(None);
+            st.turbo = Turbo::default();
             self.bounce(st, 0, None);
         };
         if st.fault || st.hook.is_none() {
             self.bounce(st, 0, None);
-            return sorry("the game's sound can't be used, see the log");
+            if test.is_some() {
+                tell("the game's sound can't be used, see the log");
+            }
+            return;
         }
         let Some((seat, who)) = st.seat.as_ref().filter(|_| driving).and_then(|s| Some((s, s.who.clone()?))) else {
             quiet(st);
-            return sorry("get in a car and take the wheel first");
+            if test.is_some() {
+                tell("get in a car and take the wheel first");
+            }
+            return;
         };
         let (car, id, c) = (seat.car, seat.id, st.book.of(&who));
+        let shift = page.timing.map_or(0, |id| self.host.config().get_int(id)).clamp(TIMING_RANGE.0, TIMING_RANGE.1);
         let wait = st.steady < 3;
         // How the car drives doesn't need a preset.
         let any = c.on() || c.hold || c.fast || c.hard != 0;
@@ -608,7 +732,8 @@ impl PopsAndBangs {
             self.pressed.fetch_or(pressed & TESTS, Ordering::Relaxed);
         }
         if !any {
-            return quiet(st);
+            quiet(st);
+            return;
         }
         if let Some(r) = title.read(id).filter(|r| r.combustion) {
             st.read = Some((now, r));
@@ -617,7 +742,10 @@ impl PopsAndBangs {
             quiet(st);
             return sorry("this car has no exhaust");
         };
-        if (test == Some(Test::Up) && c.up.sound == OFF) || (test == Some(Test::Down) && c.down.sound == OFF) {
+        if (test == Some(Test::Up) && c.gear(true).sound == OFF) || (test == Some(Test::Down) && c.gear(false).sound == OFF) {
+            if !c.shifts {
+                return sorry("turn Shift sounds on first");
+            }
             return sorry("pick a sound for that gear change first");
         }
         let higher = r.gear > 0 && r.gear < r.top;
@@ -642,7 +770,7 @@ impl PopsAndBangs {
         st.limit = st.hold.tick(target, &x, ms, hard & 2 != 0);
         // Standing on the handbrake the clutch is open all the time, and that's no gear change.
         let shifting = r.target != r.gear || (r.open && x.speed >= 2.0);
-        x.limit = st.limiter.tick(&x, shifting, c.on() && c.up.sound != OFF) && !st.hold.on() && !blocked;
+        x.limit = st.limiter.tick(&x, shifting, c.on() && c.gear(true).sound != OFF) && !st.hold.on() && !blocked;
         let own = st.limiter.native(&x);
         let long = if st.hold.on() { c.launch_ms } else { c.hard_ms };
         let want = if st.hold.on() && hard & 2 != 0 {
@@ -665,6 +793,8 @@ impl PopsAndBangs {
             st.said |= 1 << 17;
             self.info(&format!("launch control holds {:.0} rpm", 0.01 * c.hold_rpm as f32 * x.redline));
         }
+        let launching = !blocked && (st.hold.on() || (rival.launch && x.launch));
+        self.spool(title, st, &c, &x, launching.then_some(ms));
         // Only on what was read in this tick.
         let act = if c.fast && !blocked && !rival.drives && st.read.is_some_and(|r| r.0 == now) {
             st.quick.tick(&x, r.target, r.top)
@@ -690,10 +820,27 @@ impl PopsAndBangs {
         // Kerosene's neutral, where only Kerosene knows the revs: its own free-rev pops stay.
         let neutral = st.open != 0 && now >= st.open + 400 && !x.hand;
         let others = page.quiet_others.is_none_or(|id| self.host.config().get_bool(id));
-        title.hush(others && !neutral && st.engine.covers(&c, &x));
+        let covers = !neutral && st.engine.covers(&c, &x);
+        title.hush(others && covers);
+        let game = page.game.map_or(0, |id| self.host.config().get_int(id)).clamp(GAME_RANGE.0, GAME_RANGE.1);
+        if covers && game == 0 && self.punch.as_ref().is_some_and(Punch::works) {
+            title.calm(id);
+        }
+        let mut place = None;
+        if c.on() && !blocked && let Some(punch) = &self.punch {
+            punch.ready(c.pop_punch, c.bang_punch);
+            place = script.hears(car);
+            if let Some((_, _, at, _)) = place {
+                // One direction a tick, from a little above the exhausts.
+                let from = [at[0], at[1], at[2] + 0.6];
+                let hit = script.wall(car, from, st.street.way(), street::FAR);
+                st.street.saw(from, hit, now);
+            }
+        }
+        let echo = page.echo.map_or(100, |id| self.host.config().get_int(id)).clamp(ECHO_RANGE.0, ECHO_RANGE.1);
         let mut heard: Option<Shot> = None;
         for shot in &shots {
-            if !st.fault && self.shoot(title, st, id, &c, shot) && heard.is_none_or(|h| shot.flame > h.flame) {
+            if !st.fault && self.shoot(title, st, id, &c, shot, place, (shift, echo, game)) && heard.is_none_or(|h| shot.outshines(&h)) {
                 heard = Some(*shot);
             }
         }
@@ -719,10 +866,12 @@ impl NativeMod for PopsAndBangs {
                 None
             }
         };
+        let punch = title.is_some().then(|| Punch::new(host));
         Ok(Self {
             host,
             started: Instant::now(),
             title,
+            punch,
             page: Mutex::default(),
             pressed: AtomicU32::new(0),
             state: Mutex::default(),
@@ -750,7 +899,7 @@ impl NativeMod for PopsAndBangs {
                 _ => c.register_int(f.0, row.0, row.1, v, f.1, f.2, f.3, None, 0),
             };
             page.rows.push(id.ok_or_else(|| format!("the setting {} could not be registered", f.0))?);
-            if f.0 == "preset" {
+            if f.0 == "setup" {
                 c.register_button("test_bang", BANG.0, BANG.1, press_bang, user);
                 c.register_button("test_lift", LIFT.0, LIFT.1, press_lift, user);
                 c.register_button("test_up", UP.0, UP.1, press_up, user);
@@ -765,6 +914,39 @@ impl NativeMod for PopsAndBangs {
             BACK_RANGE.0,
             BACK_RANGE.1,
             BACK_RANGE.2,
+            None,
+            0,
+        );
+        page.timing = c.register_int(
+            "punch_timing",
+            TIMING.0,
+            TIMING.1,
+            0,
+            TIMING_RANGE.0,
+            TIMING_RANGE.1,
+            TIMING_RANGE.2,
+            None,
+            0,
+        );
+        page.echo = c.register_int(
+            "outdoor_echo",
+            ECHO.0,
+            ECHO.1,
+            100,
+            ECHO_RANGE.0,
+            ECHO_RANGE.1,
+            ECHO_RANGE.2,
+            None,
+            0,
+        );
+        page.game = c.register_int(
+            "game_pop",
+            GAME.0,
+            GAME.1,
+            0,
+            GAME_RANGE.0,
+            GAME_RANGE.1,
+            GAME_RANGE.2,
             None,
             0,
         );
@@ -807,6 +989,7 @@ impl NativeMod for PopsAndBangs {
         if page.rows.len() != FIELDS.len() || !player_ready {
             st.engine.quiet();
             title.hush(false);
+            title.spool(None);
             self.bounce(st, 0, None);
             self.alive.store(0, Ordering::Release);
             st.moved = 0;
@@ -843,6 +1026,19 @@ impl NativeMod for PopsAndBangs {
                 }
                 Err(why) if st.tried == 1 || st.tried == 20 => {
                     self.host.log(LogLevel::Warn, &format!("the hard cut's hook was refused ({why}), try {}", st.tried));
+                }
+                Err(_) => {}
+            }
+        }
+        if st.hook.is_some() && st.whine.is_none() && st.asked < 20 && (st.asked == 0 || frame.is_multiple_of(60)) {
+            st.asked += 1;
+            match title.hook_whine() {
+                Ok(handle) => {
+                    st.whine = Some(handle);
+                    self.info("ready: the turbo's hook is in place");
+                }
+                Err(why) if st.asked == 1 || st.asked == 20 => {
+                    self.host.log(LogLevel::Warn, &format!("the turbo's hook was refused ({why}), try {}", st.asked));
                 }
                 Err(_) => {}
             }
@@ -889,9 +1085,12 @@ impl NativeMod for PopsAndBangs {
     }
 
     fn shutdown(&self) {
-        let (handle, fuel) = self.state.lock().map_or((None, None), |mut st| (st.hook.take(), st.fuel.take()));
-        if let (Some(title), Some(fuel)) = (&self.title, fuel) {
-            title.unhook(fuel);
+        if let Some(punch) = &self.punch {
+            punch.stop();
+        }
+        let (handle, others) = self.state.lock().map_or((None, [None; 2]), |mut st| (st.hook.take(), [st.fuel.take(), st.whine.take()]));
+        for (title, other) in self.title.iter().flat_map(|t| others.iter().flatten().map(move |o| (t, *o))) {
+            title.unhook(other);
         }
         if let (Some(title), Some(handle)) = (&self.title, handle) {
             title.unhook(handle);

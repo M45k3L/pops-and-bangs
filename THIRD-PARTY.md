@@ -1,7 +1,7 @@
 # Third-party credits
 
-Pops & Bangs is GPL-3.0-or-later (see `LICENSE`). It contains no game files and no sounds: it plays the exhaust sounds
-the game already has.
+Pops & Bangs is GPL-3.0-or-later (see `LICENSE`). It contains no game files and no recordings: it plays the exhaust
+sounds the game already has, and works out its own pops (Punch) itself.
 
 ## Kerosene (MIT)
 

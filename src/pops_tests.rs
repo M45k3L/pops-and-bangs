@@ -12,10 +12,47 @@ struct Rig {
     fixed: bool,
 }
 
+/// Setups to try the rules with: a few quiet pops, a middling one that needs a hot exhaust, and one where a lot goes on.
+const QUIET: i64 = 11;
+const HOT: i64 = 12;
+const BUSY: i64 = 13;
+fn setup(which: i64) -> Config {
+    let base = Config { preset: CUSTOM, ..Config::default() };
+    match which {
+        QUIET => Config {
+            up: shift(OFF, 60, POPS, 2, 80),
+            down: shift(OFF, 60, POPS, 2, 80),
+            limiter: false,
+            until: 50,
+            gap: 110,
+            bangs: 5,
+            loud: -4,
+            bang_loud: -4,
+            flames: NO_FLAMES,
+            ..base
+        },
+        HOT => base,
+        BUSY => Config {
+            warm: false,
+            up: shift(OWN, 40, BRAP, 8, 15),
+            down: shift(OWN, 40, BANG_POPS, 6, 60),
+            until: 25,
+            gap: 60,
+            bangs: 35,
+            loud: 4,
+            bang_loud: 4,
+            flames: ALL_FLAMES,
+            flame_size: 150,
+            ..base
+        },
+        _ => Config::default().choose(which),
+    }
+}
+
 impl Rig {
     fn new(preset: i64) -> Self {
         let x = Input { time: 1000, speed: 25.0, idle: 900.0, redline: 7000.0, rpm: 3000.0, gear: 3, ..Input::default() };
-        Self { c: Config::default().choose(preset), e: Engine::default(), x, frame: 16, heard: vec![], limiter: Limiter::default(), fixed: false }
+        Self { c: setup(preset), e: Engine::default(), x, frame: 16, heard: vec![], limiter: Limiter::default(), fixed: false }
     }
     fn run(&mut self, ms: u64, gas: f32, rpm: f32) -> usize {
         self.test(ms, gas, rpm, None)
@@ -68,7 +105,7 @@ impl Rig {
 
 #[test]
 fn a_lift_pops_and_ends() {
-    for (preset, least) in [(MILD, 3), (STAGE_2, 10), (FULL_SEND, 20)] {
+    for (preset, least) in [(QUIET, 3), (HOT, 10), (BUSY, 20)] {
         let mut r = Rig::new(preset);
         assert_eq!(r.run(9000, 1.0, 6000.0), 0, "never under load");
         let from = r.x.time;
@@ -78,10 +115,10 @@ fn a_lift_pops_and_ends() {
         let last = (r.heard.last().unwrap().0 - from) as f32;
         assert!((down - 250.0..=down + 40.0).contains(&last), "{preset}: {last} of {down}");
         r.limits();
-        if preset == FULL_SEND {
+        if preset == BUSY {
             assert!(r.count(Kind::Bang) >= 3 && r.count(Kind::Crackle) >= 5);
         }
-        if preset == MILD {
+        if preset == QUIET {
             assert!(r.heard.iter().all(|h| h.1.flame == 0.0));
         }
     }
@@ -90,7 +127,7 @@ fn a_lift_pops_and_ends() {
 /// What the player asked for: set to 5000 and 3000 it pops between 5000 and 3000 rpm, always and nowhere else.
 #[test]
 fn a_lift_pops_between_the_two_levels_only() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.c = Config { preset: CUSTOM, from: 70, until: 45, gap: 100, random: 0, up: Shift { sound: OFF, ..r.c.up }, ..r.c };
     let (high, low) = (4900.0, 3150.0);
     for (top, stab) in [(6900.0, 3000), (6000.0, 16), (4800.0, 3000), (4000.0, 16), (3300.0, 500)] {
@@ -115,13 +152,13 @@ fn a_lift_pops_between_the_two_levels_only() {
     r.run(1000, 1.0, 6000.0);
     assert_eq!(r.run(3000, 0.15, 4500.0), 0);
     assert!(r.run(1000, 0.0, 4500.0) >= 9);
-    let mut r = Rig { c: r.c, ..Rig::new(FULL_SEND) };
+    let mut r = Rig { c: r.c, ..Rig::new(BUSY) };
     assert_eq!(r.run(3000, 0.0, 4500.0), 0);
 }
 
 #[test]
 fn a_long_pull_through_the_gears_still_pops() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     (r.c.until, r.c.gap, r.c.up.sound) = (45, 125, OFF);
     r.run(2000, 1.0, 6500.0);
     r.x.gear = 4;
@@ -142,7 +179,7 @@ fn the_two_levels_push_each_other() {
 
 #[test]
 fn settings_changed_during_a_lift_dont_end_it() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.run(1000, 1.0, 6500.0);
     assert!(r.coast(500, 6400.0, 6000.0) >= 3);
     r.c = Config { gap: 100, ..r.c };
@@ -153,7 +190,7 @@ fn settings_changed_during_a_lift_dont_end_it() {
 
 #[test]
 fn a_lift_goes_on_while_the_revs_are_up() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.run(1000, 1.0, 6000.0);
     r.run(20_000, 0.0, 4000.0);
     assert!(r.x.time - r.heard.last().unwrap().0 < 700, "down a long hill");
@@ -173,7 +210,7 @@ fn a_lift_goes_on_while_the_revs_are_up() {
 fn a_lift_fires_all_the_way_down_every_time() {
     // The player's own settings: down to 40 %, all bangs.
     for (bangs, gap) in [(100, 120), (63, 120), (0, 60), (30, 200)] {
-        let mut r = Rig::new(FULL_SEND);
+        let mut r = Rig::new(BUSY);
         r.c = Config { preset: CUSTOM, from: 100, until: 40, gap, bangs, ..r.c };
         let mut counts = vec![];
         for _ in 0..40 {
@@ -197,7 +234,7 @@ fn spacing_and_how_uneven_it_is() {
     for frame in [7, 16, 33] {
         for gap in [100, 400, 1000] {
             for random in [0, 25, 60, 100] {
-                let mut r = Rig { frame, ..Rig::new(FULL_SEND) };
+                let mut r = Rig { frame, ..Rig::new(BUSY) };
                 r.c = Config { preset: CUSTOM, gap, random, bangs: 100, ..r.c };
                 r.run(500, 1.0, 6500.0);
                 r.run(300_000, 0.0, 6000.0); // rolling downhill: the revs stay
@@ -216,7 +253,7 @@ fn spacing_and_how_uneven_it_is() {
 
 #[test]
 fn a_dip_a_stutter_or_no_room_doesnt_end_a_lift() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.c.until = 40;
     r.run(1000, 1.0, 6600.0);
     r.run(500, 0.0, 6000.0);
@@ -233,7 +270,7 @@ fn a_dip_a_stutter_or_no_room_doesnt_end_a_lift() {
 #[test]
 fn every_lift_counts() {
     // Short stabs, and a pedal let go of over half a second.
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     for _ in 0..50 {
         r.run(100, 0.8, 5000.0);
         assert!(r.run(400, 0.0, 4800.0) >= 1);
@@ -247,7 +284,7 @@ fn every_lift_counts() {
 #[test]
 fn all_bangs_or_none() {
     for warm in [false, true] {
-        let mut r = Rig::new(FULL_SEND);
+        let mut r = Rig::new(BUSY);
         (r.c.bangs, r.c.warm) = (100, warm);
         for _ in 0..20 {
             r.run(3000, 1.0, 6000.0);
@@ -279,7 +316,7 @@ fn copies_add_up() {
     for kind in [Kind::Crackle, Kind::Pop, Kind::Bang] {
         let mean = |loud: i64| {
             let mut e = Engine::default();
-            let c = Config { loud, bang_loud: loud, ..Config::default().choose(FULL_SEND) };
+            let c = Config { loud, bang_loud: loud, ..setup(BUSY) };
             (0..200).map(|i| e.make(&c, kind, i, 0.0).db).sum::<f32>() / 200.0
         };
         assert!((-12..12).all(|l| mean(l + 1) > mean(l) + 0.3), "{kind:?}");
@@ -289,11 +326,12 @@ fn copies_add_up() {
 #[test]
 fn pops_and_bangs_each_have_their_loudness() {
     let level = |kind, loud, bang_loud| {
-        let c = Config { loud, bang_loud, ..Config::default().choose(FULL_SEND) };
+        let c = Config { loud, bang_loud, ..setup(BUSY) };
         (Engine::default().make(&c, kind, 1, 0.0).db, kind.most(c.loudness(kind)))
     };
     for other in [-12, 0, 24] {
-        for kind in [Kind::Crackle, Kind::Pop, Kind::Brap] {
+        assert_eq!(level(Kind::Brap, other, other), level(Kind::Brap, 6, 6), "the player: the brap stays as it is");
+        for kind in [Kind::Crackle, Kind::Pop] {
             assert_eq!(level(kind, 6, other), level(kind, 6, 6), "{kind:?}");
             assert!(level(kind, -12, other).0 < level(kind, 6, other).0 - 17.0);
         }
@@ -306,11 +344,11 @@ fn pops_and_bangs_each_have_their_loudness() {
 fn quiet_when_off_cold_or_low() {
     let mut r = Rig::new(OFF);
     assert_eq!(r.run(9000, 1.0, 6500.0) + r.run(3000, 0.0, 6000.0), 0);
-    let mut r = Rig::new(STAGE_2);
+    let mut r = Rig::new(HOT);
     assert_eq!(r.run(400, 0.5, 4000.0) + r.run(3000, 0.0, 4000.0), 0);
     r.c.warm = false;
     assert!(r.run(400, 0.5, 4000.0) + r.run(3000, 0.0, 4000.0) > 0);
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     assert_eq!(r.run(5000, 1.0, 1700.0) + r.run(3000, 0.0, 1700.0), 0);
     assert_eq!(r.run(5000, 1.0, 6000.0) + r.run(5000, 0.15, 5500.0), 0, "the pedal is still down a little");
 }
@@ -318,7 +356,7 @@ fn quiet_when_off_cold_or_low() {
 #[test]
 fn the_pedal_low_revs_or_a_pause_end_it() {
     for end in 0..3 {
-        let mut r = Rig::new(FULL_SEND);
+        let mut r = Rig::new(BUSY);
         r.run(5000, 1.0, 6000.0);
         assert!(r.run(300, 0.0, 5800.0) >= 1);
         let more = match end {
@@ -335,7 +373,7 @@ fn the_pedal_low_revs_or_a_pause_end_it() {
 
 #[test]
 fn launch_control_and_limiter() {
-    let mut r = Rig::new(STAGE_2);
+    let mut r = Rig::new(HOT);
     (r.x.speed, r.x.hand, r.x.launch) = (0.0, true, true);
     assert!((15..=60).contains(&r.run(3000, 1.0, 5000.0)), "held still");
     r.x.launch = false;
@@ -343,7 +381,7 @@ fn launch_control_and_limiter() {
     assert!(r.run(1500, 0.0, 4800.0) >= 4, "off the held throttle the lift follows");
     // On the limiter, whatever the car does.
     for (speed, hand, brake, sliding) in [(25.0, false, 0.0, false), (0.0, true, 0.0, false), (0.0, true, 1.0, false), (0.5, false, 1.0, false), (12.0, false, 0.0, true), (12.0, true, 0.0, true)] {
-        let mut r = Rig::new(FULL_SEND);
+        let mut r = Rig::new(BUSY);
         (r.x.speed, r.x.hand, r.x.brake, r.x.sliding) = (speed, hand, brake, sliding);
         assert!((28..=33).contains(&r.run(3000, 1.0, 6950.0)), "{speed} {hand} {brake} {sliding}");
         assert!(r.count(Kind::Bang) > 0 && r.count(Kind::Pop) > 0);
@@ -356,7 +394,7 @@ fn launch_control_and_limiter() {
 
 /// A gear change at `rpm` with the pedal at `gas`; what it fired in the second after.
 fn change(c: Config, up: bool, gas: f32, rpm: f32, frame: u64) -> Rig {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     (r.c, r.frame) = (Config { lift: false, limiter: false, ..c }, frame);
     r.run(2000, gas, rpm);
     assert!(r.heard.is_empty());
@@ -368,12 +406,12 @@ fn change(c: Config, up: bool, gas: f32, rpm: f32, frame: u64) -> Rig {
 
 #[test]
 fn a_gear_change_fires_what_was_set() {
-    let full = Config { preset: CUSTOM, ..Config::default().choose(FULL_SEND) };
+    let full = Config { preset: CUSTOM, ..setup(BUSY) };
     for frame in [7, 16, 33, 50] {
         for up in [true, false] {
             for gap in [10, 15, 25, 60, 120, 200] {
                 for (sound, count) in [(POPS, 1), (POPS, 5), (BANGS, 3), (BANG_POPS, 4), (BRAP, 12), (BRAP, 20)] {
-                    let shift = Shift { sound, rpm: 60, count, gap };
+                    let shift = Shift { sound: OWN, mix: sound, rpm: 60, count, gap };
                     // The other direction must not matter.
                     let c = if up { Config { up: shift, down: Shift { sound: OFF, ..full.down }, ..full } } else { Config { down: shift, up: Shift { sound: OFF, ..full.up }, ..full } };
                     let r = change(c, up, if up { 1.0 } else { 0.0 }, 5000.0, frame);
@@ -395,13 +433,13 @@ fn a_gear_change_fires_what_was_set() {
 
 #[test]
 fn which_gear_changes_count() {
-    let c = Config { lift: false, limiter: false, ..Config::default().choose(FULL_SEND) };
+    let c = Config { lift: false, limiter: false, ..setup(BUSY) };
     let fired = |up, gas| !change(c, up, gas, 5000.0, 16).heard.is_empty();
     assert!(fired(true, 1.0) && !fired(true, 0.0) && fired(false, 0.0) && fired(false, 1.0));
     // Down a gear the revs are over the mark only once it's in: 3800 before, 4560 after, the mark at 4200.
     let late = Config { down: Shift { rpm: 60, ..c.down }, ..c };
     assert_eq!(change(late, false, 0.0, 3800.0, 16).heard.len(), 6);
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.c = c;
     r.run(1000, 1.0, 6000.0);
     // Through neutral, and from reverse to first.
@@ -418,13 +456,13 @@ fn which_gear_changes_count() {
 #[test]
 fn a_gear_change_during_other_pops() {
     // From the limiter it isn't lost.
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.run(2000, 1.0, 6950.0);
     r.x.gear = 4;
     r.run(200, 1.0, 6900.0);
     assert_eq!(r.count(Kind::Brap), 8);
     // Down a gear in the middle of a lift: its own six, then the lift goes on to its end.
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.run(2000, 1.0, 6500.0);
     r.run(300, 0.0, 6000.0);
     r.x.gear = 2;
@@ -437,8 +475,8 @@ fn a_gear_change_during_other_pops() {
 #[test]
 fn nothing_but_the_brap_on_a_pull_through_the_gears() {
     for climb in [300, 1500, 3000] {
-        let mut r = Rig::new(FULL_SEND);
-        (r.c.bangs, r.c.depth, r.c.loud, r.c.bang_loud) = (100, 12, 12, 12);
+        let mut r = Rig::new(BUSY);
+        (r.c.bangs, r.c.loud, r.c.bang_loud) = (100, 12, 12);
         for gear in 1..6 {
             (r.x.gear, r.x.higher) = (gear, true);
             for i in 0..climb / 16 {
@@ -449,11 +487,11 @@ fn nothing_but_the_brap_on_a_pull_through_the_gears() {
         }
         assert_eq!(r.count(Kind::Brap), r.heard.len(), "{climb}: {:?}", r.heard.iter().map(|h| h.1.kind).collect::<Vec<_>>());
         assert_eq!(r.heard.len(), 4 * 8);
-        assert!(r.heard.iter().all(|h| (-450..=-190).contains(&h.1.cents)), "a pop's pitch, not a bang's");
+        assert!(r.heard.iter().all(|h| (-230..=0).contains(&h.1.cents)), "a pop's pitch");
     }
     // Kept there it pops: soon in the last gear or without an upshift sound, else after a second and a half.
-    for (higher, sound, quiet) in [(false, BRAP, 240), (true, OFF, 240), (true, BRAP, 1490)] {
-        let mut r = Rig::new(FULL_SEND);
+    for (higher, sound, quiet) in [(false, DSG, 240), (true, OFF, 240), (true, DSG, 1490)] {
+        let mut r = Rig::new(BUSY);
         (r.x.higher, r.c.up.sound) = (higher, sound);
         assert_eq!(r.run(quiet, 1.0, 6990.0), 0);
         assert!(r.run(2000, 1.0, 6990.0) >= 12);
@@ -463,7 +501,7 @@ fn nothing_but_the_brap_on_a_pull_through_the_gears() {
 /// It used to end lifts: two or three pops, then nothing for as long as the pedal stayed up.
 #[test]
 fn two_ticks_in_a_millisecond_end_nothing() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     (r.c.from, r.c.until, r.c.gap, r.c.random) = (100, 45, 145, 25);
     r.run(2000, 1.0, 6000.0);
     let n = r.heard.len();
@@ -477,7 +515,7 @@ fn two_ticks_in_a_millisecond_end_nothing() {
 fn only_enough_accelerator_arms_a_lift() {
     for arm in (0..=100).step_by(5) {
         for gas in [0.12, 0.3, 0.52, 0.77, 0.98, 1.0] {
-            let mut r = Rig::new(FULL_SEND);
+            let mut r = Rig::new(BUSY);
             (r.c.arm, r.c.up.sound, r.c.down.sound) = (arm, OFF, OFF);
             r.run(800, gas, 6000.0);
             let pops = r.coast(1500, 6000.0, 4000.0);
@@ -501,7 +539,7 @@ fn the_length_sets_the_revs_and_the_pops() {
     for (launch, target) in [(false, 6930.0), (true, 4200.0)] {
         for span in (40..=250).step_by(10) {
             for bangs in [0, 30, 100] {
-                let mut r = Rig { fixed: true, frame: 22, ..Rig::new(FULL_SEND) };
+                let mut r = Rig { fixed: true, frame: 22, ..Rig::new(BUSY) };
                 (r.c.bangs, r.x.launch, r.x.limit, r.x.bounce, r.x.span) = (bangs, launch, !launch, true, span);
                 let (mut b, mut rpm, mut cuts) = (Bounce::new(), target - 500.0, 0);
                 for _ in 0..200 {
@@ -530,7 +568,7 @@ fn the_length_sets_the_revs_and_the_pops() {
 
 #[test]
 fn a_brap_swells_and_dies_away() {
-    let r = change(Config::default().choose(FULL_SEND), true, 1.0, 5000.0, 16);
+    let r = change(setup(BUSY), true, 1.0, 5000.0, 16);
     let db: Vec<f32> = r.heard.iter().map(|h| h.1.db).collect();
     assert!(db[2] > db[0] && db[7] < db[2] - 4.0 && r.heard[0].1.flame > 0.0 && r.heard[1].1.flame == 0.0, "{db:?}");
     assert!(r.heard[0].1.cents > r.heard[7].1.cents);
@@ -538,7 +576,7 @@ fn a_brap_swells_and_dies_away() {
 
 #[test]
 fn tests_need_a_parked_car() {
-    for preset in [MILD, STAGE_2, FULL_SEND] {
+    for preset in [QUIET, HOT, BUSY] {
         let mut r = Rig::new(preset);
         assert_eq!(r.test(500, 0.0, 900.0, Some(Test::Bang)), 0, "driving");
         r.x.speed = 0.0;
@@ -546,7 +584,7 @@ fn tests_need_a_parked_car() {
         assert_eq!(r.test(1000, 0.0, 900.0, Some(Test::Bang)), 1);
         assert_eq!(r.heard[0].1.kind, Kind::Bang);
         assert!(r.test(5000, 0.0, 900.0, Some(Test::Lift)) >= 5);
-        assert_eq!(r.test(1000, 0.0, 900.0, Some(Test::Up)), if r.c.up.sound == OFF { 2 } else { r.c.up.count as usize });
+        assert_eq!(r.test(1000, 0.0, 900.0, Some(Test::Up)), if r.c.up.sound == OFF { 2 } else { r.c.up.played().count as usize });
         assert!(r.test(300, 0.0, 900.0, Some(Test::Lift)) >= 1);
         r.x.speed = 5.0;
         assert_eq!(r.run(3000, 0.0, 900.0), 0, "pulling away ends it");
@@ -555,17 +593,65 @@ fn tests_need_a_parked_car() {
 
 #[test]
 fn slow_frames_and_extremes_stay_in_bounds() {
-    let mut r = Rig::new(FULL_SEND);
+    let mut r = Rig::new(BUSY);
     r.frame = 50;
     r.run(6000, 1.0, 6000.0);
     r.run(4000, 0.0, 5000.0);
     r.limits();
     let mut r = Rig::new(CUSTOM);
-    r.c = Config { warm: false, up: Shift { sound: BRAP, rpm: 20, count: 20, gap: 10 }, from: 100, until: 15, gap: 45, bangs: 100, loud: 24, bang_loud: 24, depth: 12, flames: ALL_FLAMES, flame_size: 250, ..r.c };
+    r.c = Config { warm: false, up: shift(OWN, 20, BRAP, 20, 10), from: 100, until: 15, gap: 45, bangs: 100, loud: 24, bang_loud: 24, flames: ALL_FLAMES, flame_size: 250, ..r.c };
     r.run(3000, 1.0, 6950.0);
     r.run(5000, 0.0, 5000.0);
     r.limits();
     assert!(r.count(Kind::Bang) > 5);
+}
+
+/// The player's own setup: a full throttle lift pops from 90 to 60 % of redline, and all the rest is on.
+#[test]
+fn full_send() {
+    let mut r = Rig::new(FULL_SEND);
+    assert_eq!(r.run(3000, 1.0, 6000.0), 0, "never under load");
+    let mut pops = 0;
+    for _ in 0..10 {
+        r.run(1500, 1.0, 6000.0);
+        pops += r.coast(3000, 6200.0, 4250.0);
+        assert_eq!(r.coast(1500, 4100.0, 1500.0), 0, "below the window");
+    }
+    assert!((50..=160).contains(&pops), "{pops}");
+    assert!((5..=pops / 2).contains(&r.count(Kind::Bang)));
+    r.limits();
+    assert!(change(r.c, true, 1.0, 6600.0, 16).count(Kind::Brap) == 8 && change(r.c, false, 0.0, 6000.0, 16).count(Kind::Bang) == 1);
+    r.x.speed = 0.0;
+    r.run(100, 0.0, 900.0);
+    assert_eq!(r.test(1000, 0.0, 900.0, Some(Test::Bang)), 1);
+}
+
+/// The player: "would be nice to have master switch for upshift and downshift sound".
+#[test]
+fn all_gear_changes_can_be_silent() {
+    let c = setup(BUSY);
+    let off = Config { shifts: false, ..c };
+    for up in [true, false] {
+        let pops = |c| change(c, up, if up { 1.0 } else { 0.0 }, 5000.0, 16).heard.iter().filter(|h| up || h.1.kind == Kind::Bang).count();
+        assert!(pops(c) > 0 && (!up || pops(off) == 0));
+        assert_eq!((off.gear(up).sound, c.gear(up).sound), (OFF, OWN));
+    }
+    assert_eq!((off.up, off.down), (c.up, c.down), "what was picked is kept");
+}
+
+/// The player: "3 different flames, 1 for crackle, 1 for pop, 1 for bang".
+#[test]
+fn each_has_its_own_flame() {
+    let mut e = Engine::default();
+    let c = Config { flames: ALL_FLAMES, flame_size: 100, ..setup(BUSY) };
+    for i in 0..200 {
+        let [crackle, pop, bang] = [Kind::Crackle, Kind::Pop, Kind::Bang].map(|k| e.make(&c, k, i, 0.0));
+        assert_eq!([crackle, pop, bang].map(|s| s.small()), [true, false, false]);
+        assert!(crackle.flame > 0.5 && pop.flame > 0.5 && bang.flame > pop.flame, "{crackle:?} {pop:?} {bang:?}");
+        assert!(bang.outshines(&pop) && pop.outshines(&crackle) && !crackle.outshines(&pop) && !crackle.outshines(&bang));
+        let bangs = Config { flames: BANG_FLAMES, ..c };
+        assert_eq!([Kind::Crackle, Kind::Pop, Kind::Bang].map(|k| e.make(&bangs, k, i, 0.0).flame > 0.0), [false, false, true]);
+    }
 }
 
 #[test]
@@ -579,22 +665,24 @@ fn a_changed_value_makes_it_custom() {
     assert_eq!(full.edited(Config { bang_loud: 6, ..full }), Config { preset: CUSTOM, bang_loud: 6, ..full });
     assert_eq!(off.edited(Config { gap: 60, ..off }), Config { gap: 60, ..off }, "off stays off");
     assert_eq!(full.edited(Config { preset: CUSTOM, ..full }), Config { preset: CUSTOM, ..full });
-    assert_eq!(full.edited(Config { preset: OFF, ..full }).until, 25);
-    let quick = full.edited(Config { fast: true, hold: true, hold_rpm: 40, ..full });
-    assert!(quick.preset == FULL_SEND && quick.fast && quick.hold, "that isn't about the sound");
-    let mild = quick.edited(Config { preset: MILD, ..quick });
-    assert_eq!(mild, Config { fast: true, hold: true, hold_rpm: 40, ..off.choose(MILD) });
-    // A brap brings a count and spacing that make one, and takes them away again; numbers set by hand stay.
+    assert_eq!(full.edited(Config { fast: false, ..full }), Config { preset: CUSTOM, fast: false, ..full }, "how it drives is part of it");
+    assert_eq!(louder.edited(Config { preset: FULL_SEND, ..louder }), full);
+    // The ready-made sounds of a gear change have their own numbers, and Custom's wait for it.
     let mine = Config { preset: CUSTOM, ..off };
-    let brap = mine.edited(Config { up: Shift { sound: BRAP, ..mine.up }, ..mine });
-    assert_eq!((brap.up, brap.down), (Shift { sound: BRAP, count: 8, gap: 15, ..mine.up }, mine.down));
-    assert_eq!(brap.edited(Config { up: Shift { gap: 20, ..brap.up }, ..brap }).up.gap, 20);
-    assert_eq!(brap.edited(Config { up: Shift { sound: BANGS, ..brap.up }, ..brap }).up, Shift { sound: BANGS, ..mine.up });
+    let brap = mine.edited(Config { up: Shift { sound: DSG, ..mine.up }, ..mine });
+    assert_eq!((brap.up, brap.down), (Shift { sound: DSG, ..mine.up }, mine.down));
+    let played = brap.up.played();
+    assert_eq!((played.mix, played.count, played.gap, played.rpm), (BRAP, 8, 15, mine.up.rpm));
+    assert_eq!(brap.edited(Config { up: Shift { gap: 20, count: 3, mix: POPS, ..brap.up }, ..brap }), brap, "they can't be changed");
+    assert_eq!(brap.edited(Config { up: Shift { rpm: 80, ..brap.up }, ..brap }).up.rpm, 80, "from where on can");
+    assert_eq!(brap.edited(Config { up: Shift { sound: OWN, ..brap.up }, ..brap }), mine);
+    let one = Shift { sound: ONE_BANG, ..mine.up }.played();
+    assert_eq!((one.mix, one.count), (BANGS, 1));
 }
 
 #[test]
 fn another_mods_pops_are_covered_by_trigger() {
-    let mut r = Rig::new(MILD);
+    let mut r = Rig::new(QUIET);
     r.run(3000, 0.5, 5000.0);
     let at = |r: &Rig, x: Input| r.e.covers(&r.c, &x);
     assert!(at(&r, r.x) && !at(&r, Input { rpm: 6950.0, gas: 1.0, ..r.x }));
@@ -602,8 +690,8 @@ fn another_mods_pops_are_covered_by_trigger() {
     assert!(!at(&r, Input { speed: 0.0, gas: 1.0, hand: true, ..r.x }));
     r.x.gear = 4;
     r.run(100, 0.5, 5000.0);
-    assert!(!at(&r, r.x), "a gear change is left alone in Mild");
-    r.c = r.c.choose(FULL_SEND);
+    assert!(!at(&r, r.x), "a gear change without a sound is left alone");
+    r.c = setup(BUSY);
     assert!(at(&r, r.x) && at(&r, Input { rpm: 6950.0, gas: 1.0, ..r.x }));
 }
 
@@ -619,7 +707,7 @@ const STANDING: [(u64, bool); 6] = [(22, false), (22, false), (26, true), (21, t
 fn the_limiters_pops_follow_the_engine() {
     for (cuts, hand) in [(&BURNOUT[..], false), (&STANDING[..], true)] {
         for (gap, random) in [(45, 0), (350, 100), (1000, 100)] {
-            let mut r = Rig::new(FULL_SEND);
+            let mut r = Rig::new(BUSY);
             (r.c.gap, r.c.random, r.x.higher, r.x.speed, r.x.hand, r.x.gear) = (gap, random, true, 0.3, hand, 1);
             (r.x.gas, r.x.brake, r.x.rpm) = (1.0, 1.0, 6950.0);
             let (start, mut dry, mut began, mut heard) = (r.x.time, false, vec![], vec![]);

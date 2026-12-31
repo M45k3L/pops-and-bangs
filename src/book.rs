@@ -3,7 +3,7 @@
 //! The file has a line each: `default|…`, `page|<who>|…` (what the settings page showed last), `car|<model>__<plate>|…` and
 //! `mine|<who>|…` (the Custom setup of a car that is on another preset now), with `<key>=<value>` separated by commas.
 
-use crate::pops::{CUSTOM, Config, OFF, Shift};
+use crate::pops::{ALL_FLAMES, BANG_FLAMES, CUSTOM, Config, FULL_SEND, OFF, Shift};
 use std::collections::BTreeMap;
 
 #[derive(Default, Debug, PartialEq)]
@@ -18,20 +18,23 @@ pub struct Book {
 
 /// Every setting, in the menu's order: its key, its smallest, largest and step (0 to 1: a switch).
 pub const FIELDS: [(&str, i64, i64, i64); COUNT] = [
-    ("preset", 0, 4, 1),
+    ("setup", 0, 5, 1),
     ("lift", 0, 1, 1),
     ("arm", 0, 100, 5),
     ("from", 20, 100, 5),
     ("until", 15, 90, 5),
     ("gap", 45, 1000, 5),
     ("random", 0, 100, 5),
-    ("bangs", 0, 100, 1),
-    ("up", 0, 4, 1),
+    ("bangs", 0, 100, 5),
+    ("shifts", 0, 1, 1),
+    ("up_sound", 0, 3, 1),
     ("up_rpm", 20, 95, 5),
+    ("up_mix", 0, 3, 1),
     ("up_count", 1, 20, 1),
     ("up_gap", 10, 200, 5),
-    ("down", 0, 4, 1),
+    ("down_sound", 0, 3, 1),
     ("down_rpm", 20, 95, 5),
+    ("down_mix", 0, 3, 1),
     ("down_count", 1, 20, 1),
     ("down_gap", 10, 200, 5),
     ("limiter", 0, 1, 1),
@@ -40,35 +43,38 @@ pub const FIELDS: [(&str, i64, i64, i64); COUNT] = [
     ("hard", 0, 3, 1),
     ("hard_ms", 40, 250, 10),
     ("launch_ms", 40, 250, 10),
+    ("turbo", 0, 1, 1),
     ("fast", 0, 1, 1),
     ("warm", 0, 1, 1),
     ("sharp", 0, 1, 1),
-    ("bass", 0, 1, 1),
     ("loud", -12, 24, 1),
     ("bang_loud", -12, 24, 1),
-    ("depth", 0, 12, 1),
+    ("pop_punch", 0, 100, 5),
+    ("bang_punch", 0, 100, 5),
+    ("bang_bass", 0, 100, 10),
     ("flames", 0, 2, 1),
     ("flame_size", 25, 250, 5),
 ];
-pub const COUNT: usize = 31;
+pub const COUNT: usize = 36;
 pub type Values = [i64; COUNT];
 
 pub fn values(c: &Config) -> Values {
     let b = i64::from;
     [
-        c.preset, b(c.lift), c.arm, c.from, c.until, c.gap, c.random, c.bangs, c.up.sound, c.up.rpm, c.up.count, c.up.gap, c.down.sound,
-        c.down.rpm, c.down.count, c.down.gap, b(c.limiter), b(c.hold), c.hold_rpm, c.hard, c.hard_ms, c.launch_ms, b(c.fast), b(c.warm),
-        b(c.sharp), b(c.bass), c.loud, c.bang_loud, c.depth, c.flames, c.flame_size,
+        c.preset, b(c.lift), c.arm, c.from, c.until, c.gap, c.random, c.bangs, b(c.shifts), c.up.sound, c.up.rpm, c.up.mix, c.up.count, c.up.gap,
+        c.down.sound, c.down.rpm, c.down.mix, c.down.count, c.down.gap, b(c.limiter), b(c.hold), c.hold_rpm, c.hard, c.hard_ms, c.launch_ms, b(c.turbo),
+        b(c.fast), b(c.warm), b(c.sharp), c.loud, c.bang_loud, c.pop_punch, c.bang_punch, c.bang_bass, c.flames, c.flame_size,
     ]
 }
 
-/// Out of range: the nearest value allowed.
+/// Out of range or between two steps: the nearest value allowed.
 pub fn config(v: Values) -> Config {
     let mut v = v;
     for (v, f) in v.iter_mut().zip(&FIELDS) {
-        *v = (*v).clamp(f.1, f.2);
+        let steps = ((*v).clamp(f.1, f.2) - f.1 + f.3 / 2) / f.3;
+        *v = (f.1 + steps * f.3).min(f.2);
     }
-    let shift = |i: usize| Shift { sound: v[i], rpm: v[i + 1], count: v[i + 2], gap: v[i + 3] };
+    let shift = |i: usize| Shift { sound: v[i], rpm: v[i + 1], mix: v[i + 2], count: v[i + 3], gap: v[i + 4] };
     Config {
         preset: v[0],
         lift: v[1] != 0,
@@ -78,23 +84,26 @@ pub fn config(v: Values) -> Config {
         gap: v[5],
         random: v[6],
         bangs: v[7],
-        up: shift(8),
-        down: shift(12),
-        limiter: v[16] != 0,
-        hold: v[17] != 0,
-        hold_rpm: v[18],
-        hard: v[19],
-        hard_ms: v[20],
-        launch_ms: v[21],
-        fast: v[22] != 0,
-        warm: v[23] != 0,
-        sharp: v[24] != 0,
-        bass: v[25] != 0,
-        loud: v[26],
-        bang_loud: v[27],
-        depth: v[28],
-        flames: v[29],
-        flame_size: v[30],
+        shifts: v[8] != 0,
+        up: shift(9),
+        down: shift(14),
+        limiter: v[19] != 0,
+        hold: v[20] != 0,
+        hold_rpm: v[21],
+        hard: v[22],
+        hard_ms: v[23],
+        launch_ms: v[24],
+        turbo: v[25] != 0,
+        fast: v[26] != 0,
+        warm: v[27] != 0,
+        sharp: v[28] != 0,
+        loud: v[29],
+        bang_loud: v[30],
+        pop_punch: v[31],
+        bang_punch: v[32],
+        bang_bass: v[33],
+        flames: v[34],
+        flame_size: v[35],
     }
 }
 
@@ -105,14 +114,29 @@ pub fn write(c: &Config) -> String {
 /// Unknown or missing keys: the default's value. A preset's values are always today's.
 fn read(text: &str) -> Config {
     let mut v = values(&Config::default());
+    let (mut up, mut down, mut punch, mut bass) = (None, None, None, None);
     for (key, value) in text.split(',').filter_map(|p| p.split_once('=')) {
-        // Up to 0.6.0 the revs a lift had to reach, now where its pops begin.
-        let key = if key == "min_rpm" { "from" } else { key };
-        if let (Some(i), Ok(n)) = (FIELDS.iter().position(|f| f.0 == key), value.trim().parse()) {
-            v[i] = n;
+        match (key, value.trim().parse()) {
+            ("up", Ok(n)) => up = Some(n),
+            ("down", Ok(n)) => down = Some(n),
+            ("punch", Ok(n)) => punch = Some(n),
+            ("bass", Ok(n)) => bass = Some(n),
+            _ => {}
+        }
+        let name = match key {
+            // Up to 0.6.0 the revs a lift had to reach, now where its pops begin.
+            "min_rpm" => "from",
+            "preset" => "setup",
+            _ => key,
+        };
+        if let (Some(i), Ok(n)) = (FIELDS.iter().position(|f| f.0 == name), value.trim().parse::<i64>()) {
+            // Up to 0.14.2 there were two more presets, 1 and 2: a car on one keeps its sound as Custom.
+            v[i] = if key == "preset" { usize::try_from(n).ok().and_then(|n| [OFF, CUSTOM, CUSTOM, FULL_SEND].get(n).copied()).unwrap_or(CUSTOM) } else { n };
         }
     }
     let mut c = config(v);
+    c.up = up.map_or(c.up, |n| c.up.was(n));
+    c.down = down.map_or(c.down, |n| c.down.was(n));
     if !text.contains(",up=") {
         // Up to 0.3.0 gear changes had one switch, and the lifts' lowest RPM.
         if text.contains("min_rpm=") {
@@ -134,7 +158,25 @@ fn read(text: &str) -> Config {
     if !text.contains(",launch_ms=") {
         c.launch_ms = c.hard_ms;
     }
+    // Up to 0.14.5 one punch was for everything, and all it did was turn it down; and more bass was on or off.
+    if let Some(punch) = punch {
+        (c.loud, c.bang_loud) = (quieter(c.loud, punch), quieter(c.bang_loud, punch));
+    }
+    if bass == Some(1) {
+        c.bang_bass = 40;
+    }
+    // Till then only bangs had a flame unless asked for, and pops without one looked broken.
+    if !text.contains(",shifts=") && c.flames == BANG_FLAMES {
+        c.flames = ALL_FLAMES;
+    }
     if c.stock() { c.choose(c.preset) } else { c }
+}
+
+/// The loudness that sounds as `loud` did with the punch at so many percent: above 0 a step counts for less.
+fn quieter(loud: i64, punch: i64) -> i64 {
+    let l = loud as f64;
+    let db = if l > 0.0 { 0.3 * l } else { l } + 30.0 * (0.01 * punch.max(1) as f64).log10();
+    ((if db > 0.0 { db / 0.3 } else { db }).round() as i64).clamp(-12, 24)
 }
 
 /// The plate as the title stores it; anything but capitals, digits and spaces: none.
@@ -152,14 +194,19 @@ pub fn key(model: u64, plate: &str) -> String {
 }
 
 impl Book {
-    /// Whether 0.10.0 or an older one wrote it: the settings page doesn't know today's settings yet.
+    /// Whether 0.14.5 or an older one wrote it: the settings page doesn't know today's settings and presets yet.
     pub fn old(text: &str) -> bool {
-        text.contains("|preset=") && !text.contains(",launch_ms=")
+        text.contains('|') && !text.contains(",shifts=")
     }
     pub fn parse(text: &str) -> Self {
         let mut book = Self::default();
+        let mut gone = vec![];
         for line in text.lines() {
-            match line.splitn(3, '|').collect::<Vec<_>>()[..] {
+            let parts = line.splitn(3, '|').collect::<Vec<_>>();
+            if parts[0] != "page" && parts.last().is_some_and(|v| v.starts_with("preset=1,") || v.starts_with("preset=2,")) {
+                gone.push(if parts[0] == "car" { parts[1] } else { "" });
+            }
+            match parts[..] {
                 ["default", v] => book.default = read(v),
                 ["page", who, v] => book.page = Some((who.to_owned(), read(v))),
                 ["car", who, v] if !who.is_empty() => {
@@ -169,6 +216,12 @@ impl Book {
                     book.mine.insert(who.to_owned(), Config { preset: CUSTOM, ..read(v) });
                 }
                 _ => {}
+            }
+        }
+        // A car on a preset that is gone goes back to its own setup, if it has one.
+        for who in gone {
+            if let Some(mine) = book.mine.get(who).copied() {
+                if who.is_empty() { book.default = mine } else { _ = book.cars.insert(who.to_owned(), mine) }
             }
         }
         // Where Custom is on that is the setup.
@@ -221,26 +274,33 @@ impl Book {
             self.mine.insert(who.to_owned(), old);
         }
         let mine = self.mine.get(who).copied();
-        let back = mine.filter(|_| says.preset == CUSTOM && old.preset != CUSTOM);
-        let new = if let Some(mine) = back {
-            // Custom was picked: its own sound again, and on it whatever else was changed along with it.
-            let mine = mine.driving(&old);
-            let mut v = values(&mine);
+        // Custom was picked: the car's own setup again, or Full Send's to start from. Full Send switched off goes altogether,
+        // its launch control and fast shifts too.
+        let back = match says.preset {
+            CUSTOM if old.preset != CUSTOM => {
+                mine.or_else(|| (old == Config::default()).then(|| Config { preset: CUSTOM, ..Config::default().choose(FULL_SEND) }))
+            }
+            OFF if old.stock() => Some(Config { preset: OFF, ..mine.unwrap_or_default() }),
+            _ => None,
+        };
+        let new = if let Some(back) = back {
+            // And on it whatever else was changed along with it.
+            let mut v = values(&back);
             for (v, (was, is)) in v.iter_mut().zip(values(&old).into_iter().zip(values(&says))).skip(1) {
                 if was != is {
                     *v = is;
                 }
             }
-            mine.edited(config(v))
+            back.edited(config(v))
         } else {
             old.edited(says)
         };
         // With the preset Off the values can be changed too.
-        if new.preset == OFF && !new.sounds_like(&old) && mine.is_none_or(|m| m.sounds_like(&old)) {
+        if new.preset == OFF && !old.stock() && !new.same(&old) && mine.is_none_or(|m| m.same(&old)) {
             self.mine.insert(who.to_owned(), Config { preset: CUSTOM, ..new });
         }
         self.set(who, new);
-        (new, mine.filter(|m| new.preset == CUSTOM && old.stock() && back.is_none() && !m.sounds_like(&new)))
+        (new, mine.filter(|m| new.preset == CUSTOM && old.stock() && back.is_none() && !m.same(&new)))
     }
     pub fn forget(&mut self, who: &str) -> bool {
         self.mine.remove(who);
@@ -251,7 +311,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pops::{CUSTOM, FULL_SEND, STAGE_2};
+    use crate::pops::{BANG_POPS, BANGS, BOMBA, BRAP, DSG, FULL_SEND, MID, NO_FLAMES, ONE_BANG, OWN, POPS, SOFT};
 
     #[test]
     fn the_file_comes_back_as_it_was() {
@@ -281,11 +341,11 @@ mod tests {
         let last = "car|a|preset=4,from=90,up=4,hard=3,hard_ms=190,bang_loud=21\ncar|b|preset=4,from=90,up=4,hard=3,hard_ms=40,launch_ms=170,bang_loud=21\n";
         let both = |who: &str| (Book::parse(last).of(who).hard_ms, Book::parse(last).of(who).launch_ms);
         assert_eq!((both("a"), both("b")), ((190, 190), (40, 170)), "0.10.0's: launch control stays as fast as it was");
-        assert!(Book::old(last.lines().next().unwrap()) && !Book::old(last.lines().nth(1).unwrap()));
-        assert_eq!(Book::parse("car|z|preset=2,loud=9").of("z"), Config::default().choose(STAGE_2), "a preset is today's");
-        let mine = Config { hold: true, hold_rpm: 45, hard: 3, hard_ms: 40, launch_ms: 200, fast: true, ..Config::default().choose(STAGE_2) };
+        assert!(last.lines().all(Book::old));
+        assert_eq!(Book::parse("car|z|setup=1,loud=9").of("z"), Config::default().choose(FULL_SEND), "a preset is today's");
+        let mine = Config { hold: true, hold_rpm: 45, hard: 3, hard_ms: 40, launch_ms: 200, fast: true, preset: CUSTOM, ..Config::default() };
         b.set("c", mine);
-        assert_eq!(Book::parse(&b.text()).of("c"), mine, "how the car drives isn't the preset's");
+        assert_eq!(Book::parse(&b.text()).of("c"), mine);
         assert_eq!(Book::parse(""), Book::default());
         assert!(!Book::old(&b.text()) && !Book::old("") && Book::old("default|preset=0,min_rpm=50,length=1700,gap=80\n"));
     }
@@ -294,8 +354,8 @@ mod tests {
         let mut b = Book::default();
         b.set("a", b.default);
         assert!(!b.own("a"));
-        b.set("a", Config::default().choose(STAGE_2));
-        assert!(b.own("a") && b.of("a").preset == STAGE_2 && b.of("b") == b.default);
+        b.set("a", Config { preset: CUSTOM, ..Config::default() });
+        assert!(b.own("a") && b.of("a").preset == CUSTOM && b.of("b") == b.default);
         b.set("a", b.default);
         assert!(b.own("a"), "back to the default's values by hand stays its own");
         b.set("", Config::default().choose(FULL_SEND));
@@ -305,7 +365,7 @@ mod tests {
     /// The player's: set up a car, try the presets, go back.
     #[test]
     fn custom_is_kept_while_other_presets_are_tried() {
-        let setup = Config { preset: CUSTOM, gap: 265, random: 80, bangs: 41, loud: 12, bang_loud: 20, hold: true, hard: 3, hard_ms: 170, ..Config::default() };
+        let setup = Config { preset: CUSTOM, gap: 265, random: 80, bangs: 40, loud: 12, bang_loud: 20, hold: true, hard: 3, hard_ms: 170, ..Config::default() };
         let pick = |b: &mut Book, who: &str, preset| {
             let old = b.of(who);
             let (new, lost) = b.edit(who, old, Config { preset, ..old });
@@ -317,24 +377,20 @@ mod tests {
             let mut b = Book::default();
             b.set(who, setup);
             b.set("other", Config { gap: 500, ..setup });
-            for preset in [FULL_SEND, STAGE_2, 1, OFF] {
+            for preset in [FULL_SEND, BOMBA, MID, SOFT, OFF] {
                 assert!(pick(&mut b, who, preset).preset == preset);
                 assert_eq!(pick(&mut b, who, CUSTOM), setup, "from {preset}");
             }
             // One after the other, as the menu goes through them.
-            for preset in [FULL_SEND, STAGE_2, 1, OFF, 1, STAGE_2, FULL_SEND] {
-                assert!(pick(&mut b, who, preset) == setup.choose(preset) || preset == OFF);
+            for preset in [FULL_SEND, BOMBA, OFF, MID, SOFT, BOMBA, FULL_SEND] {
+                assert_eq!(pick(&mut b, who, preset), setup.choose(preset), "Off is the setup, silent");
             }
-            // How the car drives is no preset's: it stays as it was set last.
-            let old = b.of(who);
-            assert_eq!(b.edit(who, old, Config { hard_ms: 40, ..old }), (Config { hard_ms: 40, ..old }, None));
-            assert_eq!(pick(&mut b, who, CUSTOM), Config { hard_ms: 40, ..setup });
             // Another preset changed becomes Custom, and says what it replaces.
             let full = pick(&mut b, who, FULL_SEND);
             let louder = Config { preset: CUSTOM, loud: 7, ..full };
-            assert_eq!(b.edit(who, full, Config { loud: 7, ..full }), (louder, Some(Config { hard_ms: 40, ..setup })));
+            assert_eq!(b.edit(who, full, Config { loud: 7, ..full }), (louder, Some(setup)));
             assert_eq!(b.edit(who, louder, Config { loud: 8, ..louder }), (Config { loud: 8, ..louder }, None), "once");
-            pick(&mut b, who, 1);
+            pick(&mut b, who, FULL_SEND);
             assert_eq!(pick(&mut b, who, CUSTOM).loud, 8);
             assert_eq!(b.of("other").gap, 500);
         }
@@ -344,32 +400,101 @@ mod tests {
         assert_eq!(pick(&mut b, "a", CUSTOM), Config { preset: CUSTOM, ..Config::default().choose(FULL_SEND) });
         let off = pick(&mut b, "a", OFF);
         b.edit("a", off, Config { gap: 700, ..off });
-        pick(&mut b, "a", STAGE_2);
+        pick(&mut b, "a", FULL_SEND);
         assert_eq!(pick(&mut b, "a", CUSTOM).gap, 700);
         // In the launcher Custom and a value can change together.
-        let mild = pick(&mut b, "a", 1);
-        let both = b.edit("a", mild, Config { preset: CUSTOM, loud: 9, ..mild }).0;
-        assert_eq!((both.gap, both.loud, both.bangs), (700, 9, 35));
+        let full = pick(&mut b, "a", FULL_SEND);
+        let both = b.edit("a", full, Config { preset: CUSTOM, loud: 9, ..full }).0;
+        assert_eq!((both.gap, both.loud, both.bangs), (700, 9, 25));
+        // A car nothing was set for: Custom starts as Full Send, and Off after Full Send leaves nothing of it on.
+        let full = Config::default().choose(FULL_SEND);
+        assert!(pick(&mut b, "new", CUSTOM) == Config { preset: CUSTOM, ..full });
+        assert!(pick(&mut b, "tried", FULL_SEND) == full && pick(&mut b, "tried", OFF) == Config::default() && !b.mine.contains_key("tried"));
         // A car that followed the default keeps what it had, and forgetting a car forgets that too.
         let mut b = Book::default();
         b.set("", setup);
-        assert_eq!((pick(&mut b, "a", 1).preset, pick(&mut b, "a", CUSTOM)), (1, setup));
-        pick(&mut b, "a", 1);
+        assert_eq!((pick(&mut b, "a", OFF).preset, pick(&mut b, "a", CUSTOM)), (OFF, setup));
+        pick(&mut b, "a", FULL_SEND);
         assert!(b.forget("a") && !b.text().contains("mine|a"));
         // Files from before.
         let was = Book::parse("car|a|preset=4,from=90,up=4,gap=350,bang_loud=21,launch_ms=190\n");
         assert_eq!(was.mine.get("a"), Some(&was.of("a")));
         assert!(!was.text().contains("mine|"), "only when it isn't on");
     }
+    /// Up to 0.14.2: 1 Mild, 2 Stage 2, 3 Full Send, 4 Custom.
+    #[test]
+    fn the_presets_that_are_gone() {
+        let player = "lift=1,arm=100,from=90,until=60,gap=300,random=100,bangs=25,up=4,up_rpm=90,up_count=8,up_gap=15,down=2,down_rpm=80,down_count=1,down_gap=60,limiter=1,hold=1,hold_rpm=60,hard=3,hard_ms=190,launch_ms=190,turbo=1,blow_loud=0,fast=1,warm=0,sharp=0,bass=1,loud=12,bang_loud=24,punch=90,depth=11,flames=1,flame_size=150";
+        let was = format!("default|preset=0,up=3\npage|m|preset=1,up=0,gap=110\ncar|m|preset=1,up=0,gap=110\ncar|n|preset=2,up=3,gap=80\ncar|f|preset=3,up=4,gap=60\ncar|p|preset=4,{player}\nmine|n|preset=4,up=1,gap=500\n");
+        let b = Book::parse(&was);
+        let full = Config::default().choose(FULL_SEND);
+        assert!(Book::old(&was) && !Book::old(&b.text()) && b.default == Config::default());
+        assert_eq!((b.of("m").preset, b.of("m").gap, b.of("n").preset, b.of("n").gap), (CUSTOM, 110, CUSTOM, 500), "its sound, or its own setup");
+        assert_eq!((b.of("f"), b.of("p")), (full, Config { preset: CUSTOM, loud: 7, bang_loud: 19, bang_bass: 40, ..full }), "Full Send is the player's setup, with the sound they found just right");
+        assert_eq!(Book::parse(&b.text()), b);
+    }
+    /// Up to 0.14.3: 0 nothing, 1 pops, 2 bangs, 3 a bang and pops, 4 a brap, each with its numbers.
+    #[test]
+    fn older_shift_sounds() {
+        let of = |up: &str| {
+            let c = Book::parse(&format!("car|a|setup=2,from=90,{up},down=1,down_count=4\n")).of("a");
+            assert_eq!((c.down.sound, c.down.mix, c.down.count), (OWN, POPS, 4));
+            (c.up.sound, c.up.mix, c.up.count, c.up.gap)
+        };
+        assert_eq!(of("up=4,up_count=8,up_gap=15"), (DSG, BRAP, 8, 15), "the brap as it comes");
+        assert_eq!(of("up=4,up_count=12,up_gap=20"), (OWN, BRAP, 12, 20));
+        assert_eq!(of("up=2,up_count=1,up_gap=80"), (ONE_BANG, BANGS, 1, 80));
+        assert_eq!(of("up=2,up_count=2,up_gap=80"), (OWN, BANGS, 2, 80));
+        assert_eq!((of("up=3,up_count=3,up_gap=60").1, of("up=0,up_count=3,up_gap=60").0), (BANG_POPS, OFF));
+        assert!(Book::old("car|a|setup=2,from=90,up=4,up_rpm=90\n"));
+    }
+    /// Up to 0.14.5 one punch turned everything down: a car that had it lower sounds as loud as it did.
+    #[test]
+    fn older_punches() {
+        let of = |text: &str| {
+            let c = Book::parse(&format!("car|a|setup=2,from=90,up_sound=1,launch_ms=90,{text}\n")).of("a");
+            (c.loud, c.bang_loud, c.pop_punch, c.bang_punch, c.bang_bass)
+        };
+        assert_eq!(of("bass=0,loud=0,bang_loud=0,punch=100,depth=0"), (0, 0, 50, 50, 0), "the bang that was just right");
+        assert_eq!(of("bass=1,loud=-4,bang_loud=3,punch=50,depth=2"), (-12, -8, 50, 50, 40));
+        assert_eq!(of("bass=0,loud=12,bang_loud=24,punch=80,depth=2"), (2, 14, 50, 50, 0));
+        assert_eq!(of("shifts=1,loud=5,bang_loud=6,pop_punch=70,bang_punch=20,bang_bass=30"), (5, 6, 70, 20, 30), "today's");
+        assert!(Book::old("default|setup=0,up_sound=3,punch=100\n"));
+        let flames = |text: &str| Book::parse(&format!("car|a|setup=2,from=90,launch_ms=90,{text}\n")).of("a").flames;
+        assert_eq!([0, 1, 2].map(|n| flames(&format!("up_sound=1,punch=100,flames={n}"))), [NO_FLAMES, ALL_FLAMES, ALL_FLAMES]);
+        assert_eq!(flames("shifts=1,flames=1"), BANG_FLAMES, "chosen today it stays");
+    }
+    /// The player: "set my custom preset as 'bomba'", "now current custom set as 'mid'", then 'soft'. Their setups as they were in the file.
+    #[test]
+    fn the_players_own_presets() {
+        // "in bomba preset, change the hardcut from launch control to both".
+        let bomba = "lift=1,arm=100,from=90,until=40,gap=300,random=100,bangs=35,shifts=1,up_sound=1,up_rpm=90,up_mix=3,up_count=8,up_gap=15,down_sound=3,down_rpm=65,down_mix=0,down_count=1,down_gap=60,limiter=1,hold=1,hold_rpm=60,hard=3,hard_ms=80,launch_ms=210,turbo=0,blow_loud=-2,fast=1,warm=0,sharp=0,loud=12,bang_loud=0,pop_punch=50,bang_punch=50,bang_bass=20,flames=2,flame_size=120";
+        let mid = "lift=1,arm=100,from=90,until=60,gap=505,random=90,bangs=10,shifts=1,up_sound=3,up_rpm=80,up_mix=0,up_count=1,up_gap=15,down_sound=3,down_rpm=80,down_mix=0,down_count=1,down_gap=15,limiter=1,hold=1,hold_rpm=60,hard=2,hard_ms=80,launch_ms=220,turbo=0,blow_loud=0,fast=0,warm=0,sharp=0,loud=3,bang_loud=0,pop_punch=50,bang_punch=50,bang_bass=0,flames=2,flame_size=150";
+        let soft = "lift=1,arm=100,from=90,until=60,gap=505,random=90,bangs=0,shifts=1,up_sound=3,up_rpm=80,up_mix=0,up_count=1,up_gap=15,down_sound=3,down_rpm=80,down_mix=0,down_count=1,down_gap=15,limiter=1,hold=0,hold_rpm=60,hard=1,hard_ms=160,launch_ms=220,turbo=0,blow_loud=0,fast=0,warm=0,sharp=0,loud=3,bang_loud=0,pop_punch=50,bang_punch=50,bang_bass=0,flames=2,flame_size=150";
+        for (preset, name, was) in [(BOMBA, "Bomba", bomba), (MID, "Mid", mid), (SOFT, "Soft", soft)] {
+            let b = Book::parse(&format!("car|a|setup=2,{was}\ncar|b|setup={preset},{was}\ncar|c|setup={preset},lift=0\n"));
+            let its = Config::default().choose(preset);
+            assert_eq!((b.of("a"), b.of("b"), b.of("c")), (Config { preset: CUSTOM, ..its }, its, its), "{name}");
+            assert_eq!(Book::parse(&b.text()), b);
+            assert_eq!(its.edited(Config { gap: 200, ..its }), Config { preset: CUSTOM, gap: 200, ..its });
+            assert_eq!((its.edited(Config { preset: FULL_SEND, ..its }), crate::rows::PRESETS[preset as usize]), (Config::default().choose(FULL_SEND), name));
+        }
+    }
     #[test]
     fn every_preset_fits_the_page() {
-        for p in 0..=4 {
+        for p in OFF..=SOFT {
             let c = Config::default().choose(p);
             assert_eq!(config(values(&c)), c);
             for (v, f) in values(&c).iter().zip(&FIELDS) {
                 assert!((v - f.1) % f.3 == 0 && (f.1..=f.2).contains(v), "{} {v}", f.0);
             }
         }
+    }
+    /// The bang chance went in steps of 1 up to 0.13.0.
+    #[test]
+    fn values_between_two_steps() {
+        let bangs = |n: i64| Book::parse(&format!("car|a|preset=4,from=90,up=4,bangs={n}\n")).of("a").bangs;
+        assert_eq!([0, 2, 3, 18, 41, 63, 98, 100, 300].map(bangs), [0, 0, 5, 20, 40, 65, 100, 100, 100]);
     }
     #[test]
     fn plates() {
