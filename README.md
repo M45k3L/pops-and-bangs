@@ -64,8 +64,8 @@ https://github.com/user-attachments/assets/fe1a6063-18f3-4caf-a40c-67e71988c58a
 - **Mid** is the calm one: a few pops, rarely a bang, one pop on each shift and no fast shifts.
 - **Soft** is Mid without bangs and launch control, for an everyday car.
 - A car keeps its Custom while you try these. Pick Custom to get it back.
-- The first time you pick Custom in a car, it starts as a copy of the preset that was on.
 - Change a setting on one of them and a new Custom replaces the old one.
+- A car's first Custom starts as a copy of the preset that was on, or of Full Send if it was Off.
 - The settings above are those of the car you were in last, or of all other cars if you were on foot.
 
 ## Shift sounds
