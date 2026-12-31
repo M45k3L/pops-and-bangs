@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/fe1a6063-18f3-4caf-a40c-67e71988c58a
 
 - Turn the mod on, start the game and get in a car.
 - Open the menu with **RB + D-Pad Left** or **F7** and pick a **Preset**.
-- Change any setting and the preset becomes **Custom**, your own setup.
+- Change any setting and the preset becomes **Custom**, your own setup for that car only.
 - The menu explains every setting at the bottom.
 
 ## The menu
@@ -56,12 +56,15 @@ https://github.com/user-attachments/assets/fe1a6063-18f3-4caf-a40c-67e71988c58a
 
 ## Cars and presets
 
-- Every car (model and plate) has its own settings from the first change you make in it.
+- **Custom is unique to each car.** Set up one car, then another, and each keeps its own setup.
+- Get back in the first one and its setup is there again, also after a restart.
+- A car is known by its model and plate. With a new plate it starts over.
 - **Full Send** is a whole setup: deep bangs, a DSG brap, launch control, a hard cut and fast shifts.
 - **Bomba** is another one: longer lift-offs, louder pops and a faster hard cut on the rev limiter.
 - **Mid** is the calm one: a few pops, rarely a bang, one pop on each shift and no fast shifts.
 - **Soft** is Mid without bangs and launch control, for an everyday car.
-- Each car keeps its Custom setup while you try these. Pick Custom to get it back.
+- A car keeps its Custom while you try these. Pick Custom to get it back.
+- The first time you pick Custom in a car, it starts as a copy of the preset that was on.
 - Change a setting on one of them and a new Custom replaces the old one.
 - The settings above are those of the car you were in last, or of all other cars if you were on foot.
 
